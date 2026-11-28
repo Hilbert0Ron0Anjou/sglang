@@ -93,6 +93,9 @@ class BaseKVConnector(BaseConnector):
     def list(self, prefix: str) -> List[str]:
         raise NotImplementedError()
 
+    def may_share_backend(self, other: object) -> bool:
+        return self is other
+
 
 class BaseFileConnector(BaseConnector):
     """

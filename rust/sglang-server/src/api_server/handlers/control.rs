@@ -341,6 +341,7 @@ impl CoreHandle {
         &self,
         tags: Option<Vec<String>>,
     ) -> Result<(), CoreError> {
+        let _hold = self.inner.frontend.hold_for_update().await;
         self.ack("release-memory-occupation", &|| {
             ControlRequest::ReleaseMemoryOccupationReqInput(ReleaseMemoryOccupationReqInput::new(
                 Rid::new().to_string(),

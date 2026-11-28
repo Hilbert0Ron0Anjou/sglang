@@ -301,7 +301,7 @@ class _WeightUpdaterManagerTestBase(CustomTestCase):
         )
         gather.start()
         self.addCleanup(gather.stop)
-        override = get_parallel().override(tp_rank=0, tp_size=1)
+        override = get_parallel().override(tp_rank=0, tp_size=1, pp_size=1)
         override.__enter__()
         self.addCleanup(override.__exit__, None, None, None)
         self.recorded = []

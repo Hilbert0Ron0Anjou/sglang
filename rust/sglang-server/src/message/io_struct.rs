@@ -293,6 +293,8 @@ control_messages! {
         weight_version: Option<String>,
         selector: String,
         torch_empty_cache: bool,
+        phase: String,
+        update_id: Option<String>,
     }
 
     /// `/update_weights_from_ipc`: Python's `UpdateWeightsFromIPCReqInput`.
@@ -722,7 +724,12 @@ pub struct TensorWeightUpdate {
 }
 
 impl UpdateWeightsFromTensorReqInput {
-    pub fn new(rid: String, update: TensorWeightUpdate) -> Self {
+    pub fn with_phase(
+        rid: String,
+        update: TensorWeightUpdate,
+        phase: impl Into<String>,
+        update_id: Option<String>,
+    ) -> Self {
         Self {
             rid,
             serialized_named_tensors: update.serialized_named_tensors,
@@ -732,6 +739,8 @@ impl UpdateWeightsFromTensorReqInput {
             weight_version: update.weight_version,
             selector: update.selector,
             torch_empty_cache: update.torch_empty_cache,
+            phase: phase.into(),
+            update_id,
         }
     }
 }

@@ -228,22 +228,182 @@ impl CoreHandle {
         .await
     }
 
+    pub(crate) async fn release_rejected_tensor_weight_update(&self, update: TensorWeightUpdate) {
+        if update
+            .serialized_named_tensors
+            .iter()
+            .all(|payload| payload.0.is_empty())
+            || self
+                .require_single_rank("update_weights_from_tensor")
+                .is_err()
+        {
+            return;
+        }
+        let handle = self.clone();
+        let _ = tokio::spawn(async move {
+            let hold = handle.inner.frontend.hold_for_update().await;
+            let tx_id = Rid::new().to_string();
+            handle.abort_tensor_payload(&tx_id, update).await;
+            drop(hold);
+        })
+        .await;
+    }
+
     pub(crate) async fn update_weights_from_tensor(
         &self,
         update: TensorWeightUpdate,
     ) -> Result<WeightUpdateOutcome, CoreError> {
-        check_selector(&update.selector)?;
-        self.single_rank_update(
-            "update_weights_from_tensor",
-            update.abort_all_requests,
-            update.weight_version.clone(),
-            &|| {
-                ControlRequest::UpdateWeightsFromTensorReqInput(
-                    UpdateWeightsFromTensorReqInput::new(Rid::new().to_string(), update.clone()),
-                )
-            },
-        )
+        if let Err(err) = check_selector(&update.selector) {
+            self.release_rejected_tensor_weight_update(update).await;
+            return Err(err);
+        }
+        self.require_single_rank("update_weights_from_tensor")?;
+        if update.abort_all_requests {
+            self.abort(None, AbortEnding::AbortFinishReason);
+        }
+        let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let guard = CancelFlagOnDrop::new(cancelled.clone());
+        let handle = self.clone();
+        let outcome = tokio::spawn(async move {
+            handle
+                .run_update_weights_from_tensor(update, cancelled)
+                .await
+        })
         .await
+        .map_err(|error| CoreError::Internal(error.to_string()))?;
+        guard.disarm();
+        outcome
+    }
+
+    async fn abort_tensor_payload(&self, tx_id: &str, update: TensorWeightUpdate) {
+        if update
+            .serialized_named_tensors
+            .iter()
+            .all(|payload| payload.0.is_empty())
+        {
+            return;
+        }
+        let selector = if check_selector(&update.selector).is_ok() {
+            update.selector
+        } else {
+            "all".into()
+        };
+        let cancel_abort = TensorWeightUpdate {
+            serialized_named_tensors: update.serialized_named_tensors,
+            load_format: update.load_format,
+            flush_cache: false,
+            abort_all_requests: false,
+            weight_version: None,
+            selector,
+            torch_empty_cache: false,
+        };
+        let _ = self
+            .tensor_weight_phase("abort", tx_id, &cancel_abort)
+            .await;
+    }
+
+    async fn tensor_weight_phase(
+        &self,
+        phase: &str,
+        tx_id: &str,
+        payload: &TensorWeightUpdate,
+    ) -> Result<WeightUpdateOutcome, CoreError> {
+        let outcomes = self
+            .control(&|| {
+                ControlRequest::UpdateWeightsFromTensorReqInput(
+                    UpdateWeightsFromTensorReqInput::with_phase(
+                        Rid::new().to_string(),
+                        payload.clone(),
+                        phase,
+                        Some(tx_id.to_owned()),
+                    ),
+                )
+            })
+            .await
+            .decode::<WeightUpdateOutcome>("update_weights_from_tensor")?;
+        Ok(merge_tensor_update(&outcomes))
+    }
+
+    async fn run_update_weights_from_tensor(
+        &self,
+        update: TensorWeightUpdate,
+        cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<WeightUpdateOutcome, CoreError> {
+        let hold = self.inner.frontend.hold_for_update().await;
+        let tx_id = Rid::new().to_string();
+        let abort_payload = TensorWeightUpdate {
+            serialized_named_tensors: Vec::new(),
+            load_format: update.load_format.clone(),
+            flush_cache: false,
+            abort_all_requests: false,
+            weight_version: None,
+            selector: update.selector.clone(),
+            torch_empty_cache: false,
+        };
+        if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+            self.abort_tensor_payload(&tx_id, update).await;
+            drop(hold);
+            return Ok(WeightUpdateOutcome {
+                success: false,
+                message: "Cancelled".into(),
+            });
+        }
+        let apply_payload = TensorWeightUpdate {
+            serialized_named_tensors: Vec::new(),
+            load_format: update.load_format.clone(),
+            flush_cache: update.flush_cache,
+            abort_all_requests: false,
+            weight_version: update.weight_version.clone(),
+            selector: update.selector.clone(),
+            torch_empty_cache: update.torch_empty_cache,
+        };
+
+        let prepare = match self.tensor_weight_phase("prepare", &tx_id, &update).await {
+            Ok(prepare) => prepare,
+            Err(error) => {
+                let _ = self
+                    .tensor_weight_phase("abort", &tx_id, &abort_payload)
+                    .await;
+                drop(hold);
+                return Err(error);
+            }
+        };
+        let outcome = if !prepare.success || cancelled.load(std::sync::atomic::Ordering::Acquire) {
+            let _ = self
+                .tensor_weight_phase("abort", &tx_id, &abort_payload)
+                .await;
+            if !prepare.success {
+                prepare
+            } else {
+                WeightUpdateOutcome {
+                    success: false,
+                    message: "Cancelled".into(),
+                }
+            }
+        } else {
+            match self
+                .tensor_weight_phase("apply", &tx_id, &apply_payload)
+                .await
+            {
+                Ok(applied) => applied,
+                Err(error) => {
+                    let _ = self
+                        .tensor_weight_phase("abort", &tx_id, &abort_payload)
+                        .await;
+                    drop(hold);
+                    return Err(error);
+                }
+            }
+        };
+        drop(hold);
+        Ok(WeightUpdateOutcome {
+            message: weight_version_suffix(
+                outcome.message,
+                outcome.success,
+                update.weight_version.as_deref(),
+            ),
+            success: outcome.success,
+        })
     }
 
     /// Python wraps this one's single-rank check in its failure message
@@ -386,6 +546,48 @@ fn weight_version_suffix(message: String, success: bool, weight_version: Option<
     match weight_version {
         Some(version) if success => format!("{message} Weight version updated to {version}."),
         _ => message,
+    }
+}
+
+struct CancelFlagOnDrop(Option<std::sync::Arc<std::sync::atomic::AtomicBool>>);
+
+impl CancelFlagOnDrop {
+    fn new(flag: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Self {
+        Self(Some(flag))
+    }
+
+    fn disarm(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for CancelFlagOnDrop {
+    fn drop(&mut self) {
+        if let Some(flag) = self.0.take() {
+            flag.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
+fn merge_tensor_update(outcomes: &[WeightUpdateOutcome]) -> WeightUpdateOutcome {
+    if outcomes.iter().all(|outcome| outcome.success) {
+        return merge_update(outcomes);
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut errors = Vec::new();
+    for outcome in outcomes {
+        if !outcome.success && !outcome.message.is_empty() && seen.insert(outcome.message.as_str())
+        {
+            errors.push(outcome.message.as_str());
+        }
+    }
+    WeightUpdateOutcome {
+        success: false,
+        message: if errors.is_empty() {
+            "Failed".into()
+        } else {
+            errors.join(" | ")
+        },
     }
 }
 
@@ -988,6 +1190,11 @@ mod tests {
                 request
                     .sink
                     .try_send(ResponseItem::Control(status_reply(false, "no session")))
+                    .unwrap();
+                let abort = accept_intake(harness.intake_rx.recv_async().await.unwrap());
+                abort
+                    .sink
+                    .try_send(ResponseItem::Control(status_reply(true, "Aborted")))
                     .unwrap();
             },
         );

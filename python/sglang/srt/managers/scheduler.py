@@ -222,6 +222,7 @@ from sglang.srt.managers.io_struct import (
     UpdateWeightsFromDistributedReqInput,
     UpdateWeightsFromIPCReqInput,
     UpdateWeightsFromTensorReqInput,
+    UpdateWeightsFromTensorReqOutput,
     UpdateWeightVersionReqInput,
     UpdateWeightVersionReqOutput,
 )
@@ -536,6 +537,7 @@ class Scheduler(
     kv_checksum_computer: Optional[KvChecksumComputer] = None
     # Unlimited-OCR collaborators; None for every other model.
     uocr_runtime: Optional[UocrSchedulerRuntime] = None
+    weight_updater: Optional[SchedulerWeightUpdaterManager] = None
     resolve_forward_inputs = staticmethod(resolve_forward_inputs)
     # Class-level defaults so stub schedulers built via __new__ skip the log.
     log_schedule_decisions: bool = False
@@ -2452,15 +2454,33 @@ class Scheduler(
                 self._dispatch_tokenized_mm_requests(recv_req, vmm_errors)
                 continue
 
-            output = self._request_dispatcher(recv_req)
+            prev_verdict = None
+            if (
+                get_parallel().pp_size > 1
+                and isinstance(recv_req, RpcReqInput)
+                and not self.pp_group.is_first_rank
+            ):
+                prev_verdict = self._pp_recv_verdict()
+                _, earlier = prev_verdict
+                output = (
+                    earlier
+                    if not earlier.success
+                    else self._request_dispatcher(recv_req)
+                )
+            else:
+                output = self._request_dispatcher(recv_req)
             if output is None:
                 output = self._rust_control_ack(recv_req)
             if output is not None:
                 if get_parallel().pp_size > 1 and isinstance(
-                    output, (ReleaseMemoryOccupationReqOutput, RpcReqOutput)
+                    output,
+                    (
+                        ReleaseMemoryOccupationReqOutput,
+                        RpcReqOutput,
+                        UpdateWeightsFromTensorReqOutput,
+                    ),
                 ):
-                    # Answered by the first stage once every stage has run it.
-                    self._pp_pass_verdict(output, recv_req)
+                    self._pp_pass_verdict(output, recv_req, prev_verdict=prev_verdict)
                 else:
                     self.send_control_output(output, recv_req)
 
@@ -2648,6 +2668,7 @@ class Scheduler(
             memory_saver_adapter=self.memory_saver_adapter,
             flush_cache=self.flush_cache,
             is_fully_idle=self.is_fully_idle,
+            is_paused=lambda: self.pause_state.paused,
             scheduler=self,
             metrics_collector=self.metrics_collector,
         )
@@ -6582,6 +6603,11 @@ class Scheduler(
         self, empty_cache: bool = True, *, pp_all_idle: bool = False
     ) -> bool:
         """Flush memory pools (e.g., KV cache, Mamba cache) and optionally empty device allocator cache."""
+        if (
+            self.weight_updater is not None
+            and self.weight_updater.has_active_tensor_transaction()
+        ):
+            return False
         # After the PP vote, every stage must enter reset on the same iteration.
         if pp_all_idle or self.is_fully_idle(ignore_waiting=self.pause_state.paused):
             self.cur_batch_for_debug = None

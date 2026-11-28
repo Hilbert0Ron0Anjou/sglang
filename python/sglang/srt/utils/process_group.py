@@ -15,8 +15,11 @@
 
 from __future__ import annotations
 
+import logging
 import pickle
-from typing import Any, List, Optional
+import queue
+import threading
+from typing import Any, List, Optional, Tuple
 
 import numpy as np
 import torch
@@ -25,10 +28,14 @@ import torch.distributed as dist
 from sglang.srt.utils.common import torch_release
 from sglang.srt.utils.device import is_musa
 
+logger = logging.getLogger(__name__)
+
 __all__ = [
     "monkey_patch_p2p_access_check",
     "broadcast_pyobj",
     "point_to_point_pyobj",
+    "AsyncP2PPyobjReceiver",
+    "AsyncP2PSendReaper",
     "init_custom_process_group",
 ]
 
@@ -169,6 +176,68 @@ def point_to_point_pyobj(
 
     # Other ranks in pp_group do nothing
     return []
+
+
+class AsyncP2PPyobjReceiver:
+    def __init__(self) -> None:
+        self._req_q: queue.Queue = queue.Queue()
+        self._done_q: queue.Queue = queue.Queue()
+        self._thread = threading.Thread(
+            target=self._run, name="p2p-pyobj-receiver", daemon=True
+        )
+        self._thread.start()
+
+    def _run(self) -> None:
+        while True:
+            rank, group, src, dst, tag = self._req_q.get()
+            try:
+                data = point_to_point_pyobj([], rank, group, src, dst, tag=tag)
+            except Exception as exc:
+                self._done_q.put((False, exc))
+            else:
+                self._done_q.put((True, data))
+
+    def submit(
+        self,
+        rank: int,
+        group: Optional[torch.distributed.ProcessGroup],
+        src: int,
+        dst: int,
+        tag: int = 0,
+    ) -> None:
+        self._req_q.put((rank, group, src, dst, tag))
+
+    def poll(self) -> Tuple[bool, bool, Any]:
+        try:
+            ok, payload = self._done_q.get_nowait()
+        except queue.Empty:
+            return False, True, None
+        return True, ok, payload
+
+
+class AsyncP2PSendReaper:
+    def __init__(self) -> None:
+        self._work_q: queue.Queue = queue.Queue()
+        self._thread = threading.Thread(
+            target=self._run, name="p2p-send-reaper", daemon=True
+        )
+        self._thread.start()
+
+    def _run(self) -> None:
+        while True:
+            works = self._work_q.get()
+            while works:
+                work = works.pop(0)
+                try:
+                    work.work.wait()
+                except Exception:
+                    logger.exception("Async P2P send wait failed")
+                del work
+            del works
+
+    def submit(self, works: List[Any]) -> None:
+        if works:
+            self._work_q.put(list(works))
 
 
 # Copy from pytorch and OpenRLHF to allow creating multiple main groups.

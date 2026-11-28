@@ -2274,6 +2274,8 @@ class UpdateWeightsFromTensorReqInput(BaseReq, kw_only=True):
     selector: Literal["target", "draft", "all"] = "all"
     # Whether to call torch.cuda.empty_cache() during flush
     torch_empty_cache: bool = False
+    phase: str = "single"
+    update_id: Optional[str] = None
 
 
 class UpdateWeightsFromTensorReqOutput(BaseReq, kw_only=True):

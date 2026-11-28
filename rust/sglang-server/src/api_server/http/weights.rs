@@ -395,32 +395,424 @@ async fn update_weights_from_distributed(
     )
 }
 
+struct InternalTensorUpdateFields {
+    rejected: bool,
+}
+
+impl<'de> serde::Deserialize<'de> for InternalTensorUpdateFields {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct Visitor;
+
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = InternalTensorUpdateFields;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a JSON object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut seen_phase = false;
+                let mut seen_update_id = false;
+                let mut rejected = false;
+                while let Some(key) = map.next_key::<std::borrow::Cow<'_, str>>()? {
+                    match key.as_ref() {
+                        "phase" => {
+                            let value: Value = map.next_value()?;
+                            if seen_phase || value.as_str() != Some("single") {
+                                rejected = true;
+                            }
+                            seen_phase = true;
+                        }
+                        "update_id" => {
+                            let value: Value = map.next_value()?;
+                            if seen_update_id || !value.is_null() {
+                                rejected = true;
+                            }
+                            seen_update_id = true;
+                        }
+                        _ => {
+                            map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(InternalTensorUpdateFields { rejected })
+            }
+        }
+
+        deserializer.deserialize_map(Visitor)
+    }
+}
+
+async fn json_bytes<S: Send + Sync>(
+    state: &S,
+    request: axum::extract::Request,
+) -> Result<bytes::Bytes, JsonRejection> {
+    use axum::extract::FromRequest;
+
+    if !json_content_type(request.headers()) {
+        return Err(axum::extract::rejection::MissingJsonContentType::default().into());
+    }
+    Ok(bytes::Bytes::from_request(request, state).await?)
+}
+
+fn json_content_type(headers: &axum::http::HeaderMap) -> bool {
+    headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<mime::Mime>().ok())
+        .is_some_and(|mime| {
+            mime.type_() == "application"
+                && (mime.subtype() == "json" || mime.suffix().is_some_and(|name| name == "json"))
+        })
+}
+
+struct SalvagedPayloadItem(WireBytes);
+
+impl<'de> serde::Deserialize<'de> for SalvagedPayloadItem {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct Visitor;
+
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = SalvagedPayloadItem;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a serialized payload entry")
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                use base64::Engine;
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(value)
+                    .unwrap_or_default();
+                Ok(SalvagedPayloadItem(WireBytes(bytes)))
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(SalvagedPayloadItem(WireBytes(Vec::new())))
+            }
+
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(SalvagedPayloadItem(WireBytes(Vec::new())))
+            }
+
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(SalvagedPayloadItem(WireBytes(Vec::new())))
+            }
+
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(SalvagedPayloadItem(WireBytes(Vec::new())))
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(SalvagedPayloadItem(WireBytes(Vec::new())))
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(SalvagedPayloadItem(WireBytes(Vec::new())))
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(SalvagedPayloadItem(WireBytes(Vec::new())))
+            }
+        }
+
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+struct SalvagedPayloadList(Vec<WireBytes>);
+
+impl<'de> serde::Deserialize<'de> for SalvagedPayloadList {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct Visitor;
+
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = SalvagedPayloadList;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a serialized payload array")
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                let mut payloads = Vec::new();
+                while let Some(SalvagedPayloadItem(item)) = seq.next_element()? {
+                    payloads.push(item);
+                }
+                Ok(SalvagedPayloadList(payloads))
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(SalvagedPayloadList(Vec::new()))
+            }
+
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(SalvagedPayloadList(Vec::new()))
+            }
+
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(SalvagedPayloadList(Vec::new()))
+            }
+
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(SalvagedPayloadList(Vec::new()))
+            }
+
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(SalvagedPayloadList(Vec::new()))
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(SalvagedPayloadList(Vec::new()))
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(SalvagedPayloadList(Vec::new()))
+            }
+        }
+
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+struct SalvagedTensorUpdate(Option<TensorWeightUpdate>);
+
+impl<'de> serde::Deserialize<'de> for SalvagedTensorUpdate {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct Visitor;
+
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = SalvagedTensorUpdate;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a JSON object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut payload_count = 0usize;
+                let mut serialized_named_tensors = Vec::new();
+                let mut load_format_count = 0usize;
+                let mut load_format = None;
+                let mut selector_count = 0usize;
+                let mut selector = None;
+                while let Some(key) = map.next_key::<std::borrow::Cow<'_, str>>()? {
+                    match key.as_ref() {
+                        "serialized_named_tensors" => {
+                            payload_count += 1;
+                            if payload_count == 1 {
+                                serialized_named_tensors =
+                                    map.next_value::<SalvagedPayloadList>()?.0;
+                            } else {
+                                map.next_value::<serde::de::IgnoredAny>()?;
+                                serialized_named_tensors.clear();
+                            }
+                        }
+                        "load_format" => {
+                            load_format_count += 1;
+                            let value: Value = map.next_value()?;
+                            load_format = if load_format_count == 1 {
+                                value.as_str().map(str::to_owned)
+                            } else {
+                                None
+                            };
+                        }
+                        "selector" => {
+                            selector_count += 1;
+                            let value: Value = map.next_value()?;
+                            selector = if selector_count == 1 {
+                                value.as_str().map(str::to_owned)
+                            } else {
+                                None
+                            };
+                        }
+                        _ => {
+                            map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                if payload_count != 1
+                    || serialized_named_tensors
+                        .iter()
+                        .all(|payload| payload.0.is_empty())
+                {
+                    return Ok(SalvagedTensorUpdate(None));
+                }
+                Ok(SalvagedTensorUpdate(Some(TensorWeightUpdate {
+                    serialized_named_tensors,
+                    load_format,
+                    flush_cache: false,
+                    abort_all_requests: false,
+                    weight_version: None,
+                    selector: selector.unwrap_or_else(|| "all".into()),
+                    torch_empty_cache: false,
+                })))
+            }
+        }
+
+        deserializer.deserialize_map(Visitor)
+    }
+}
+
+fn decode_salvaged_payloads(payloads: &[String]) -> Vec<WireBytes> {
+    use base64::Engine;
+    payloads
+        .iter()
+        .map(|payload| {
+            base64::engine::general_purpose::STANDARD
+                .decode(payload)
+                .map(WireBytes)
+                .unwrap_or_else(|_| WireBytes(Vec::new()))
+        })
+        .collect()
+}
+
+async fn release_salvaged_tensor_json(state: &AppState, bytes: &[u8]) {
+    if let Ok(SalvagedTensorUpdate(Some(update))) = serde_json::from_slice(bytes) {
+        state
+            .core
+            .release_rejected_tensor_weight_update(update)
+            .await;
+    }
+}
+
 async fn update_weights_from_tensor(
     State(state): State<Arc<AppState>>,
-    body: Result<Json<api::UpdateWeightsFromTensorRequest>, JsonRejection>,
+    request: axum::extract::Request,
 ) -> Response {
-    let request = match self::body(body) {
-        Ok(request) => request,
-        Err(message) => return native_error(StatusCode::BAD_REQUEST, &message, false),
+    let bytes = match json_bytes(&state, request).await {
+        Ok(bytes) => bytes,
+        Err(rejection) => {
+            return native_error(StatusCode::BAD_REQUEST, &rejection.body_text(), false);
+        }
+    };
+    let request = match Json::<api::UpdateWeightsFromTensorRequest>::from_bytes(&bytes) {
+        Ok(Json(request)) => request,
+        Err(rejection) => {
+            release_salvaged_tensor_json(&state, &bytes).await;
+            return native_error(StatusCode::BAD_REQUEST, &rejection.body_text(), false);
+        }
+    };
+    let internal: InternalTensorUpdateFields = match serde_json::from_slice(&bytes) {
+        Ok(internal) => internal,
+        Err(error) => {
+            release_salvaged_tensor_json(&state, &bytes).await;
+            return native_error(StatusCode::BAD_REQUEST, &error.to_string(), false);
+        }
     };
     let serialized_named_tensors = match decode_payloads(&request.serialized_named_tensors) {
         Ok(payloads) => payloads,
-        Err(message) => return native_error(StatusCode::BAD_REQUEST, &message, false),
+        Err(message) => {
+            let salvaged = decode_salvaged_payloads(&request.serialized_named_tensors);
+            state
+                .core
+                .release_rejected_tensor_weight_update(TensorWeightUpdate {
+                    serialized_named_tensors: salvaged,
+                    load_format: request.load_format,
+                    flush_cache: false,
+                    abort_all_requests: false,
+                    weight_version: None,
+                    selector: request.selector.unwrap_or_else(|| "all".into()),
+                    torch_empty_cache: false,
+                })
+                .await;
+            return native_error(StatusCode::BAD_REQUEST, &message, false);
+        }
     };
-    update_response(
+    let update = TensorWeightUpdate {
+        serialized_named_tensors,
+        load_format: request.load_format,
+        flush_cache: request.flush_cache.unwrap_or(true),
+        abort_all_requests: request.abort_all_requests,
+        weight_version: request.weight_version,
+        selector: request.selector.unwrap_or_else(|| "all".into()),
+        torch_empty_cache: request.torch_empty_cache,
+    };
+    if internal.rejected {
         state
             .core
-            .update_weights_from_tensor(TensorWeightUpdate {
-                serialized_named_tensors,
-                load_format: request.load_format,
-                flush_cache: request.flush_cache.unwrap_or(true),
-                abort_all_requests: request.abort_all_requests,
-                weight_version: request.weight_version,
-                selector: request.selector.unwrap_or_else(|| "all".into()),
-                torch_empty_cache: request.torch_empty_cache,
-            })
-            .await,
-    )
+            .release_rejected_tensor_weight_update(update)
+            .await;
+        return update_response(Ok(WeightUpdateOutcome {
+            success: false,
+            message: "'phase' and 'update_id' are internal update_weights_from_tensor parameters"
+                .into(),
+        }));
+    }
+    update_response(state.core.update_weights_from_tensor(update).await)
 }
 
 async fn update_weights_from_ipc(
@@ -636,7 +1028,7 @@ mod tests {
         reply: serde_json::Value,
     ) -> (StatusCode, serde_json::Value, Vec<rmpv::Value>) {
         let (state, intake_rx) = test_state();
-        let response = tokio::spawn(
+        let mut response = tokio::spawn(
             routes().with_state(state).oneshot(
                 HttpRequest::builder()
                     .method("POST")
@@ -658,13 +1050,28 @@ mod tests {
         else {
             panic!("positional wire");
         };
+        let encoded_reply = Bytes::from(rmp_serde::to_vec_named(&reply).unwrap());
         request
             .sink
-            .try_send(ResponseItem::Control(Bytes::from(
-                rmp_serde::to_vec_named(&reply).unwrap(),
-            )))
+            .try_send(ResponseItem::Control(encoded_reply.clone()))
             .unwrap();
-        let response = response.await.unwrap().unwrap();
+        let response = loop {
+            tokio::select! {
+                biased;
+                res = &mut response => break res.unwrap().unwrap(),
+                event = intake_rx.recv_async() => match event {
+                    Ok(TmEvent::Intake { request, admission }) => {
+                        assert!(admission.try_accept());
+                        request
+                            .sink
+                            .try_send(ResponseItem::Control(encoded_reply.clone()))
+                            .unwrap();
+                    }
+                    Ok(_) => panic!("{uri}: unexpected event"),
+                    Err(_) => break response.await.unwrap().unwrap(),
+                },
+            }
+        };
         let status = response.status();
         let bytes = to_bytes(response.into_body(), 1 << 16).await.unwrap();
         (status, serde_json::from_slice(&bytes).unwrap(), items)

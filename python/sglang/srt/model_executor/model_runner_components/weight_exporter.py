@@ -126,9 +126,16 @@ class WeightExporter:
         na = NetworkAddress(master_address, group_port)
         message = ""
         try:
-            for _, weights in self.get_model().named_parameters():
+            model = self.get_model()
+            prepare_send = getattr(
+                model, "prepare_remote_instance_nccl_send_tensor", None
+            )
+            for name, weights in model.named_parameters():
+                send_tensor = (
+                    prepare_send(name, weights) if prepare_send is not None else weights
+                )
                 torch.distributed.broadcast(
-                    weights,
+                    send_tensor,
                     src=0,
                     group=send_group,
                 )
@@ -144,12 +151,32 @@ class WeightExporter:
         current_platform.empty_cache()
         return success, message
 
-    def save_remote_model(self: WeightExporter, url: str):
+    def validate_save_remote_model(
+        self: WeightExporter,
+        url: str,
+        *,
+        pre_write_global: bool = False,
+    ):
+        self._check_weight_export_supported()
+        from sglang.srt.model_loader.loader import RemoteModelLoader
+
+        RemoteModelLoader.validate_save_target(
+            self.get_model(), url, pre_write_global=pre_write_global
+        )
+
+    def save_remote_model(
+        self: WeightExporter, url: str, *, _skip_prefix_check: bool = False
+    ):
         self._check_weight_export_supported()
         from sglang.srt.model_loader.loader import RemoteModelLoader
 
         logger.info(f"Saving model to {url}")
-        RemoteModelLoader.save_model(self.get_model(), self.get_model_path(), url)
+        RemoteModelLoader.save_model(
+            self.get_model(),
+            self.get_model_path(),
+            url,
+            _skip_prefix_check=_skip_prefix_check,
+        )
 
     def save_sharded_model(
         self: WeightExporter,

@@ -384,45 +384,81 @@ class WeightUpdater:
         named_tensors: List[Tuple[str, Union[torch.Tensor, LocalSerializedTensor]]],
         load_format: Optional[str] = None,
     ):
+        def _reject(error: str) -> Tuple[bool, str]:
+            release_local_serialized_tensors(named_tensors)
+            return False, error
+
         error = _unsupported_derived_weight_cache_error(self.get_model())
         if error is None and load_format == "direct":
             error = _direct_weight_update_error(self.get_model())
         if error is not None:
-            return False, error
+            return _reject(error)
 
-        monkey_patch_torch_reductions()
-        self._assert_weight_cache_inactive("update_weights_from_tensor")
+        try:
+            monkey_patch_torch_reductions()
+            self._assert_weight_cache_inactive("update_weights_from_tensor")
+        except Exception:
+            release_local_serialized_tensors(named_tensors)
+            raise
         if load_format == "flattened_bucket":
             # Handle flattened bucket format
+            error = validate_flattened_bucket_payload(named_tensors)
+            if error is not None:
+                return _reject(error)
             return self._update_weights_from_flattened_bucket(
                 flattened_tensor_bucket_dict=named_tensors
             )
 
-        # We need to get device after patch otherwise the device would be wrong
-        device_module = torch.get_device_module(self.device)
-        infered_device = device_module.current_device()
+        try:
+            # We need to get device after patch otherwise the device would be wrong
+            device_module = torch.get_device_module(self.device)
+            infered_device = device_module.current_device()
 
-        # The payload lists one entry per engine rank. An attention-owning
-        # draft records its narrowed rank at init, so read the deployment rank
-        # here, on the scheduler thread outside any draft scope.
-        parallel = get_parallel()
-        copies = parallel.tp_size * parallel.pp_size
-        for name, tensor in named_tensors:
-            if (
-                isinstance(tensor, LocalSerializedTensor)
-                and len(tensor.values) != copies
-            ):
-                return False, (
-                    f"{name}: expected one serialized copy per engine rank "
-                    f"({copies}), got {len(tensor.values)}"
+            # The payload lists one entry per engine rank. An attention-owning
+            # draft records its narrowed rank at init, so read the deployment rank
+            # here, on the scheduler thread outside any draft scope.
+            error = validate_named_tensor_entries(
+                named_tensors, direct=load_format == "direct"
+            )
+            if error is None:
+                error = validate_serialized_tensor_copies(named_tensors)
+            if error is not None:
+                return _reject(error)
+            params_dict = None
+            if load_format == "direct":
+                params_dict = dict(self.get_model().named_parameters())
+                error = _direct_weight_update_missing_keys_error(
+                    params_dict, named_tensors
                 )
-        rank = _engine_rank()
-        named_tensors = [
-            (name, _unwrap_tensor(tensor, rank=rank, device=infered_device))
-            for name, tensor in named_tensors
-        ]
+                if error is not None:
+                    return _reject(error)
+            has_serialized = any(
+                isinstance(t, LocalSerializedTensor) for _, t in named_tensors
+            )
+            rank = _engine_rank() if has_serialized else 0
+        except Exception:
+            release_local_serialized_tensors(named_tensors)
+            raise
+        unwrapped = []
+        for idx, (name, tensor) in enumerate(named_tensors):
+            try:
+                unwrapped.append(
+                    (name, _unwrap_tensor(tensor, rank=rank, device=infered_device))
+                )
+            except Exception:
+                unwrapped.clear()
+                release_local_serialized_tensors(named_tensors[idx + 1 :])
+                raise
+        named_tensors = unwrapped
         if load_format == "direct":
-            _model_load_weights_direct(self.get_model(), named_tensors)
+            error = _direct_weight_update_shape_mismatch_error(
+                params_dict, named_tensors
+            )
+            if error is not None:
+                del named_tensors
+                return False, error
+            for name, tensor in named_tensors:
+                default_weight_loader(params_dict[name], tensor)
         elif load_format in self.custom_weight_loaders:
             custom_loader = dynamic_import(load_format)
             custom_loader(self.get_model(), named_tensors)
@@ -518,8 +554,133 @@ def _unpaired_weight_halves_error(model: torch.nn.Module) -> Optional[str]:
     )
 
 
+def _direct_weight_update_missing_keys_error(
+    params_dict: dict[str, torch.nn.Parameter],
+    named_tensors: List[Tuple[str, Any]],
+) -> Optional[str]:
+    missing = list(
+        dict.fromkeys(name for name, _ in named_tensors if name not in params_dict)
+    )
+    if not missing:
+        return None
+    shown = ", ".join(missing[:8]) + (", ..." if len(missing) > 8 else "")
+    return f"Direct weight update contains unknown parameter(s): {shown}"
+
+
+def validate_flattened_bucket_payload(named_tensors: Any) -> Optional[str]:
+    if (
+        isinstance(named_tensors, dict)
+        and isinstance(named_tensors.get("flattened_tensor"), torch.Tensor)
+        and isinstance(named_tensors.get("metadata"), (list, tuple))
+    ):
+        return None
+    return (
+        "flattened_bucket payload must be a dict with Tensor "
+        "'flattened_tensor' and sequence 'metadata'"
+    )
+
+
+def validate_named_tensor_entries(
+    named_tensors: Any, *, direct: bool = False
+) -> Optional[str]:
+    if not isinstance(named_tensors, (list, tuple)):
+        return (
+            "named_tensors must be a list or tuple of (name, tensor) pairs, "
+            f"got {type(named_tensors).__name__}"
+        )
+    for idx, item in enumerate(named_tensors):
+        if not isinstance(item, (tuple, list)) or len(item) != 2:
+            return f"named_tensors[{idx}] must be a (name, tensor) pair"
+        name, tensor = item
+        if not isinstance(name, str):
+            return f"named_tensors[{idx}] name must be a str, got {type(name).__name__}"
+        if direct and not isinstance(tensor, (torch.Tensor, LocalSerializedTensor)):
+            return (
+                f"Direct weight update entry '{name}' must be a Tensor or "
+                f"LocalSerializedTensor, got {type(tensor).__name__}"
+            )
+    return None
+
+
+def _direct_weight_update_shape_mismatch_error(
+    params_dict: dict[str, torch.nn.Parameter],
+    named_tensors: List[Tuple[str, Any]],
+) -> Optional[str]:
+    mismatches = []
+    for name, tensor in named_tensors:
+        if isinstance(tensor, LocalSerializedTensor):
+            continue
+        param = params_dict.get(name)
+        if param is None:
+            continue
+        if not isinstance(tensor, torch.Tensor):
+            mismatches.append(f"{name} (expected Tensor, got {type(tensor).__name__})")
+            continue
+        if not (
+            (param.numel() == 1 and tensor.numel() == 1)
+            or param.size() == tensor.size()
+        ):
+            mismatches.append(
+                f"{name} (got {tuple(tensor.size())}, expected {tuple(param.size())})"
+            )
+    if not mismatches:
+        return None
+    shown = ", ".join(mismatches[:8]) + (", ..." if len(mismatches) > 8 else "")
+    return f"Direct weight update has shape mismatch(es): {shown}"
+
+
+def validate_serialized_tensor_copies(
+    named_tensors: List[Tuple[str, Any]],
+) -> Optional[str]:
+    if not any(
+        isinstance(item, (tuple, list))
+        and len(item) == 2
+        and isinstance(item[1], LocalSerializedTensor)
+        for item in named_tensors
+    ):
+        return None
+    parallel = get_parallel()
+    copies = parallel.tp_size * parallel.pp_size
+    for item in named_tensors:
+        if not isinstance(item, (tuple, list)) or len(item) != 2:
+            continue
+        name, tensor = item
+        if isinstance(tensor, LocalSerializedTensor) and len(tensor.values) != copies:
+            return (
+                f"{name}: expected one serialized copy per engine rank "
+                f"({copies}), got {len(tensor.values)}"
+            )
+    return None
+
+
+def validate_direct_weight_update(
+    model: torch.nn.Module,
+    named_tensors: List[Tuple[str, Any]],
+) -> Optional[str]:
+    error = _unsupported_derived_weight_cache_error(model)
+    if error is None:
+        error = _direct_weight_update_error(model)
+    if error is None:
+        error = validate_named_tensor_entries(named_tensors, direct=True)
+    if error is None:
+        error = validate_serialized_tensor_copies(named_tensors)
+    if error is not None:
+        return error
+    params_dict = dict(model.named_parameters())
+    error = _direct_weight_update_missing_keys_error(params_dict, named_tensors)
+    if error is not None:
+        return error
+    return _direct_weight_update_shape_mismatch_error(params_dict, named_tensors)
+
+
 def _model_load_weights_direct(model, named_tensors: List[Tuple[str, torch.Tensor]]):
     params_dict = dict(model.named_parameters())
+    error = _direct_weight_update_missing_keys_error(params_dict, named_tensors)
+    if error is not None:
+        raise KeyError(error)
+    error = _direct_weight_update_shape_mismatch_error(params_dict, named_tensors)
+    if error is not None:
+        raise ValueError(error)
     for name, tensor in named_tensors:
         default_weight_loader(params_dict[name], tensor)
 
@@ -535,16 +696,74 @@ def _unwrap_tensor(tensor, rank, device):
     return tensor.to(device)
 
 
-def unwrap_local_serialized_tensors(named_tensors, device: str):
-    if not any(isinstance(t, LocalSerializedTensor) for _, t in named_tensors):
-        return named_tensors
-    monkey_patch_torch_reductions()
+def release_local_serialized_tensors(
+    named_tensors: Any,
+) -> None:
+    if isinstance(named_tensors, dict):
+        flattened_tensor = named_tensors.get("flattened_tensor")
+        if not isinstance(flattened_tensor, LocalSerializedTensor):
+            return
+        named_tensors = [("flattened_tensor", flattened_tensor)]
+    elif not isinstance(named_tensors, (list, tuple)):
+        return
+    if not any(
+        isinstance(item, (tuple, list))
+        and len(item) == 2
+        and isinstance(item[1], LocalSerializedTensor)
+        for item in named_tensors
+    ):
+        return
     rank = _engine_rank()
-    current_device = torch.get_device_module(device).current_device()
-    return [
-        (name, _unwrap_tensor(tensor, rank=rank, device=current_device))
-        for name, tensor in named_tensors
-    ]
+    patched = False
+    for item in named_tensors:
+        if not isinstance(item, (tuple, list)) or len(item) != 2:
+            continue
+        name, tensor = item
+        if not isinstance(tensor, LocalSerializedTensor):
+            continue
+        try:
+            if rank >= len(tensor.values):
+                continue
+            if not patched:
+                monkey_patch_torch_reductions()
+                patched = True
+            rebuilt = tensor.get(rank)
+            del rebuilt
+        except Exception as e:
+            logger.warning(
+                "Failed to release LocalSerializedTensor '%s' on rank %d: %s",
+                name,
+                rank,
+                e,
+            )
+
+
+def unwrap_local_serialized_tensors(named_tensors, device: str):
+    if not isinstance(named_tensors, (list, tuple)) or not any(
+        isinstance(item, (tuple, list))
+        and len(item) == 2
+        and isinstance(item[1], LocalSerializedTensor)
+        for item in named_tensors
+    ):
+        return named_tensors
+    try:
+        monkey_patch_torch_reductions()
+        rank = _engine_rank()
+        current_device = torch.get_device_module(device).current_device()
+    except Exception:
+        release_local_serialized_tensors(named_tensors)
+        raise
+    unwrapped = []
+    for idx, (name, tensor) in enumerate(named_tensors):
+        try:
+            unwrapped.append(
+                (name, _unwrap_tensor(tensor, rank=rank, device=current_device))
+            )
+        except Exception:
+            unwrapped.clear()
+            release_local_serialized_tensors(named_tensors[idx + 1 :])
+            raise
+    return unwrapped
 
 
 @dataclass

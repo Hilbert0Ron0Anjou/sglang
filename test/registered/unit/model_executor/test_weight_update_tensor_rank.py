@@ -155,7 +155,7 @@ class TestTensorUpdateRebuildsEachIpcTensorOnce(CustomTestCase):
             )
         manager._session = _WeightUpdateSession(selector=selector)
         request = SimpleNamespace(
-            serialized_named_tensors=[b""],
+            serialized_named_tensors=[b"", b""],
             load_format=load_format,
             selector=selector,
             weight_version=None,
@@ -166,6 +166,10 @@ class TestTensorUpdateRebuildsEachIpcTensorOnce(CustomTestCase):
             get_parallel().override(tp_size=2, pp_size=1, pp_rank=0, tp_rank=1),
             patch(
                 "sglang.srt.managers.scheduler_components.weight_updater.control_request_barrier"
+            ),
+            patch(
+                "sglang.srt.managers.scheduler_components.weight_updater.control_request_all_gather_object",
+                side_effect=lambda obj: [obj],
             ),
         ):
             return manager.update_weights_from_tensor(request)

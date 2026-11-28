@@ -3,7 +3,7 @@ from __future__ import annotations
 import logging
 import time
 import traceback
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from typing import (
     TYPE_CHECKING,
@@ -16,10 +16,12 @@ from typing import (
     Set,
     Tuple,
 )
+from urllib.parse import urlparse
 
 import msgspec
 import torch
 
+from sglang.srt.connector.utils import parse_model_name
 from sglang.srt.constants import (
     GPU_MEMORY_ALL_TYPES,
     GPU_MEMORY_TYPE_CUDA_GRAPH,
@@ -66,7 +68,14 @@ from sglang.srt.managers.scheduler_components.request_list import (
     assert_empty,
 )
 from sglang.srt.model_executor.model_runner_components.weight_updater import (
+    LocalSerializedTensor,
+    _direct_weight_update_shape_mismatch_error,
+    release_local_serialized_tensors,
     unwrap_local_serialized_tensors,
+    validate_direct_weight_update,
+    validate_flattened_bucket_payload,
+    validate_named_tensor_entries,
+    validate_serialized_tensor_copies,
 )
 from sglang.srt.model_executor.weight_checker import overall_checksum
 from sglang.srt.platforms import current_platform
@@ -127,6 +136,24 @@ class _WeightUpdateSession(msgspec.Struct, frozen=True):
     loaded_weights: bool = False
 
 
+class _PreparedTensorUpdate(msgspec.Struct, frozen=True):
+    update_id: Optional[str]
+    runners: List[Tuple[str, Any]]
+    named_tensors: Any
+    load_format: Optional[str]
+
+
+def _not_paused() -> bool:
+    return False
+
+
+_FLUSH_REFUSED_MSG = (
+    "Weights were updated, but the cache was not flushed because "
+    "requests are still running or queued. Retract or finish "
+    "them, then call /flush_cache."
+)
+
+
 @dataclass(kw_only=True, slots=True)
 class SchedulerWeightUpdaterManager:
     tp_worker: Any
@@ -134,17 +161,25 @@ class SchedulerWeightUpdaterManager:
     memory_saver_adapter: Any
     flush_cache: Callable[..., bool]
     is_fully_idle: Callable[..., bool]
+    is_paused: Callable[[], bool] = _not_paused
     scheduler: Optional[Any] = None
     metrics_collector: Optional[Any] = None
     offload_tags: set = field(default_factory=set)
     stashed_model_static_state: Any = None
-    # replicated on every TP rank, so a rejected call returns on all ranks before any barrier
     _session: Optional[_WeightUpdateSession] = None
+    _prepared_tensor_update: Optional[_PreparedTensorUpdate] = None
+    _active_tensor_update_id: Optional[str] = None
     _plugin_state: Dict[str, Any] = field(default_factory=dict)
     tp_cpu_group: Any = field(init=False)
 
     def __post_init__(self) -> None:
         self.tp_cpu_group = get_parallel().tp_group.cpu_group
+
+    def has_active_tensor_transaction(self) -> bool:
+        return (
+            self._active_tensor_update_id is not None
+            or self._prepared_tensor_update is not None
+        )
 
     @contextmanager
     def _observe_weight_load(self, source: str) -> Iterator[None]:
@@ -286,45 +321,313 @@ class SchedulerWeightUpdaterManager:
 
     def update_weights_from_tensor(self, recv_req: UpdateWeightsFromTensorReqInput):
         """Update the online model parameter from tensors on the selected runners."""
-        if self._session is None:
-            return UpdateWeightsFromTensorReqOutput(
-                success=False,
-                message="update_weights_from_tensor must run between "
-                "begin_weight_update() and end_weight_update()",
-            )
+        if isinstance(recv_req, UpdateWeightsFromTensorReqInput):
+            phase = recv_req.phase
+            update_id = recv_req.update_id
+        else:
+            phase = "single"
+            update_id = None
+
+        if phase == "abort":
+            return self._abort_tensor_weight_update(recv_req, update_id)
         with self._observe_weight_load("tensor"):
-            self.scheduler.wait_for_launched_forward()
-            named_tensors = self.tp_worker.deserialize_own_rank(
-                recv_req.serialized_named_tensors
+            if phase == "apply":
+                return self._apply_tensor_weight_update(recv_req, update_id)
+            return self._prepare_tensor_weight_update(
+                recv_req, phase=phase, update_id=update_id
             )
+
+    def _abort_tensor_weight_update(
+        self, recv_req: UpdateWeightsFromTensorReqInput, update_id: Optional[str]
+    ) -> UpdateWeightsFromTensorReqOutput:
+        prepared = self._prepared_tensor_update
+        if prepared is not None and (
+            update_id is None or prepared.update_id == update_id
+        ):
+            self._prepared_tensor_update = None
+            del prepared
+        if self._active_tensor_update_id is not None and (
+            update_id is None or self._active_tensor_update_id == update_id
+        ):
+            self._active_tensor_update_id = None
+        if recv_req.serialized_named_tensors:
+            selector_failed = False
+            try:
+                runners = self._select_runners(recv_req.selector)
+            except Exception:
+                runners = []
+                selector_failed = True
+            if runners or selector_failed:
+                try:
+                    named_tensors = self.tp_worker.deserialize_own_rank(
+                        recv_req.serialized_named_tensors
+                    )
+                except Exception as e:
+                    logger.warning(
+                        "Failed to deserialize cancelled tensor payload during abort: %s",
+                        e,
+                    )
+                else:
+                    release_local_serialized_tensors(named_tensors)
+                    del named_tensors
+        control_request_barrier()
+        return UpdateWeightsFromTensorReqOutput(success=True, message="Aborted")
+
+    def _flush_cache_locally_if_all_idle(
+        self, recv_req, success: bool, message: str
+    ) -> Tuple[bool, str]:
+        try:
+            can_flush = bool(self.is_fully_idle(ignore_waiting=self.is_paused()))
+        except Exception as e:
+            can_flush = False
+            logger.error("is_fully_idle failed: %s", e)
+        if not all(control_request_all_gather_object(can_flush)):
+            return False, _FLUSH_REFUSED_MSG
+        try:
+            flushed, flush_msg = self.flush_cache_after_weight_update(
+                recv_req, success, message
+            )
+            local_error = None if flushed else flush_msg
+        except Exception as e:
+            local_error = str(e)
+        flush_errors = [
+            e for e in control_request_all_gather_object(local_error) if e is not None
+        ]
+        if flush_errors:
+            return False, " | ".join(dict.fromkeys(flush_errors))
+        return success, message
+
+    def _prepare_tensor_weight_update(
+        self,
+        recv_req: UpdateWeightsFromTensorReqInput,
+        *,
+        phase: str,
+        update_id: Optional[str],
+    ) -> UpdateWeightsFromTensorReqOutput:
+        local_errors: List[str] = []
+        runners: List[Tuple[str, Any]] = []
+        selector_failed = False
+        named_tensors = None
+        decoded = False
+
+        if phase not in ("single", "prepare"):
+            local_errors.append(f"Unknown update_weights_from_tensor phase: {phase!r}")
+        if phase == "prepare":
+            if self.has_active_tensor_transaction():
+                local_errors.append(
+                    "update_weights_from_tensor prepare already has a pending transaction"
+                )
+            elif update_id is not None:
+                self._active_tensor_update_id = update_id
+        if self._session is None:
+            local_errors.append(
+                "update_weights_from_tensor must run between "
+                "begin_weight_update() and end_weight_update()"
+            )
+        expected_payloads = get_parallel().tp_size * get_parallel().pp_size
+        actual_payloads = len(recv_req.serialized_named_tensors)
+        if actual_payloads != expected_payloads:
+            local_errors.append(
+                "serialized_named_tensors must hold one payload per engine rank "
+                f"(tp_size * pp_size = {expected_payloads}), got {actual_payloads}"
+            )
+
+        try:
             runners = self._select_runners(recv_req.selector)
-            # A PP stage hosting none of the selected runners must not open the handles.
-            if runners and recv_req.load_format != "flattened_bucket":
-                named_tensors = unwrap_local_serialized_tensors(
-                    named_tensors, device=self.tp_worker.model_runner.device
+        except Exception as e:
+            selector_failed = True
+            local_errors.append(str(e))
+
+        if not local_errors or (
+            recv_req.serialized_named_tensors and (runners or selector_failed)
+        ):
+            try:
+                named_tensors = self.tp_worker.deserialize_own_rank(
+                    recv_req.serialized_named_tensors
                 )
-            success, message = True, "Success"
-            for _, runner in runners:
-                success, message = runner.weight_updater.update_weights_from_tensor(
-                    named_tensors=named_tensors,
-                    load_format=recv_req.load_format,
+                decoded = True
+            except Exception as e:
+                if not local_errors:
+                    local_errors.append(f"deserialize: {e}")
+
+        if not local_errors and decoded and named_tensors is None and runners:
+            local_errors.append(
+                "update_weights_from_tensor payload deserialized to None"
+            )
+
+        if not local_errors and named_tensors is not None and runners:
+            if recv_req.load_format == "flattened_bucket":
+                structure_error = validate_flattened_bucket_payload(named_tensors)
+            else:
+                structure_error = validate_named_tensor_entries(
+                    named_tensors, direct=recv_req.load_format == "direct"
                 )
-                if not success:
-                    break
+            if structure_error is not None:
+                local_errors.append(structure_error)
+
+        if not local_errors and named_tensors is not None:
+            for role, runner in runners:
+                try:
+                    error = runner.weight_updater.load_rejection(
+                        "update_weights_from_tensor"
+                    )
+                    if error is None and recv_req.load_format == "direct":
+                        error = validate_direct_weight_update(
+                            runner.weight_updater.get_model(), named_tensors
+                        )
+                    elif error is None and recv_req.load_format != "flattened_bucket":
+                        error = validate_serialized_tensor_copies(named_tensors)
+                except Exception as e:
+                    error = str(e)
+                if error is not None:
+                    local_errors.append(f"{role}: {error}")
+
+        released_by_unwrap = False
+        if named_tensors is not None and recv_req.load_format != "flattened_bucket":
+            if not local_errors and runners:
+                had_serialized = any(
+                    isinstance(t, LocalSerializedTensor) for _, t in named_tensors
+                )
+                released_by_unwrap = True
+                try:
+                    named_tensors = unwrap_local_serialized_tensors(
+                        named_tensors, device=self.tp_worker.model_runner.device
+                    )
+                except Exception as e:
+                    local_errors.append(f"unwrap: {e}")
+                else:
+                    if had_serialized and recv_req.load_format == "direct":
+                        for role, runner in runners:
+                            try:
+                                error = _direct_weight_update_shape_mismatch_error(
+                                    dict(
+                                        runner.weight_updater.get_model().named_parameters()
+                                    ),
+                                    named_tensors,
+                                )
+                            except Exception as e:
+                                error = str(e)
+                            if error is not None:
+                                local_errors.append(f"{role}: {error}")
+
+        local_error = " | ".join(dict.fromkeys(local_errors)) or None
+        group_errors = [
+            e for e in control_request_all_gather_object(local_error) if e is not None
+        ]
+        if group_errors:
+            if (
+                named_tensors is not None
+                and not released_by_unwrap
+                and (runners or selector_failed)
+            ):
+                release_local_serialized_tensors(named_tensors)
+            del named_tensors
+            message = " | ".join(dict.fromkeys(group_errors))
+            logger.error(message)
+            control_request_barrier()
+            return UpdateWeightsFromTensorReqOutput(success=False, message=message)
+
+        self._prepared_tensor_update = _PreparedTensorUpdate(
+            update_id=update_id,
+            runners=runners,
+            named_tensors=named_tensors,
+            load_format=recv_req.load_format,
+        )
+        del named_tensors
+        if phase == "prepare":
+            control_request_barrier()
+            return UpdateWeightsFromTensorReqOutput(success=True, message="Success")
+        return self._apply_tensor_weight_update(recv_req, update_id)
+
+    def _apply_tensor_weight_update(
+        self,
+        recv_req: UpdateWeightsFromTensorReqInput,
+        update_id: Optional[str],
+    ) -> UpdateWeightsFromTensorReqOutput:
+        local_error: Optional[str] = None
+        any_runner_mutated = False
+        prepared = self._prepared_tensor_update
+
+        if self._session is None:
+            local_error = (
+                "update_weights_from_tensor must run between "
+                "begin_weight_update() and end_weight_update()"
+            )
+            if prepared is not None and (
+                update_id is None or prepared.update_id == update_id
+            ):
+                self._prepared_tensor_update = None
+            if self._active_tensor_update_id is not None and (
+                update_id is None or self._active_tensor_update_id == update_id
+            ):
+                self._active_tensor_update_id = None
+            del prepared
+        elif prepared is None or prepared.update_id != update_id:
+            if (
+                prepared is None
+                and update_id is not None
+                and self._active_tensor_update_id == update_id
+            ):
+                self._active_tensor_update_id = None
+            local_error = (
+                "update_weights_from_tensor apply has no matching prepared batch"
+            )
+            del prepared
+        else:
+            self._prepared_tensor_update = None
+            if self._active_tensor_update_id == update_id:
+                self._active_tensor_update_id = None
+            runners = prepared.runners
+            named_tensors = prepared.named_tensors
+            load_format = prepared.load_format
+            del prepared
+            try:
+                self.scheduler.wait_for_launched_forward()
+            except Exception as e:
+                local_error = f"wait_for_launched_forward: {e}"
+            else:
+                for _, runner in runners:
+                    if load_format != "direct":
+                        any_runner_mutated = True
+                    try:
+                        ok, msg = runner.weight_updater.update_weights_from_tensor(
+                            named_tensors=named_tensors,
+                            load_format=load_format,
+                        )
+                    except Exception as e:
+                        ok, msg = False, str(e)
+                    if ok:
+                        any_runner_mutated = True
+                    else:
+                        local_error = msg
+                        break
             # Dropped before the flush, so torch_empty_cache can return their blocks.
             del named_tensors
-            if success:
+
+        if any_runner_mutated and self._session is not None:
+            self._session = msgspec.structs.replace(self._session, loaded_weights=True)
+
+        load_errors = [
+            e for e in control_request_all_gather_object(local_error) if e is not None
+        ]
+        if load_errors:
+            success, message = False, " | ".join(dict.fromkeys(load_errors))
+        else:
+            success, message = True, "Success"
+            if self._session is not None:
                 self._session = msgspec.structs.replace(
                     self._session, loaded_weights=True
                 )
-                self.record_weight_version_after_update(recv_req.weight_version)
-                success, message = self.flush_cache_after_weight_update(
+            self.record_weight_version_after_update(recv_req.weight_version)
+            if recv_req.flush_cache:
+                success, message = self._flush_cache_locally_if_all_idle(
                     recv_req, success, message
                 )
-            if not success:
-                logger.error(message)
-            control_request_barrier()
-            return UpdateWeightsFromTensorReqOutput(success=success, message=message)
+
+        if not success:
+            logger.error(message)
+        control_request_barrier()
+        return UpdateWeightsFromTensorReqOutput(success=success, message=message)
 
     def update_weights_from_ipc(self, recv_req: UpdateWeightsFromIPCReqInput):
         """Update the online model parameter from IPC for checkpoint-engine integration."""
@@ -394,6 +697,7 @@ class SchedulerWeightUpdaterManager:
             if error is not None:
                 return BeginWeightUpdateReqOutput(success=False, message=error)
         self.scheduler.wait_for_launched_forward()
+        self._prepared_tensor_update = None
         for _, runner in runners:
             runner.weight_updater.begin_weight_update()
         self._session = _WeightUpdateSession(selector=recv_req.selector)
@@ -402,6 +706,11 @@ class SchedulerWeightUpdaterManager:
 
     def end_weight_update(self, recv_req: EndWeightUpdateReqInput):
         """Finalize the runners begin opened; post_load_weights only if no load ran (P2P/RDMA)."""
+        if self.has_active_tensor_transaction():
+            return EndWeightUpdateReqOutput(
+                success=False,
+                message="a tensor weight update is in progress; finish or abort it before end_weight_update()",
+            )
         if self._session is None:
             return EndWeightUpdateReqOutput(
                 success=False,
@@ -510,16 +819,21 @@ class SchedulerWeightUpdaterManager:
 
     def release_memory_occupation(self, recv_req: ReleaseMemoryOccupationReqInput):
         scheduler = self.scheduler
-        idle = self.is_fully_idle(
+        has_tx = self.has_active_tensor_transaction()
+        can_release = (not has_tx) and self.is_fully_idle(
             ignore_waiting=scheduler is not None and scheduler.pause_state.paused
         )
         # A rank refusing alone would leave its peers in the barriers below.
-        if not all(control_request_all_gather_object(idle)):
+        if not all(control_request_all_gather_object(can_release)):
             return ReleaseMemoryOccupationReqOutput(
                 success=False,
-                message="Memory was not released because requests are still "
-                "running or queued. Finish them, or pause generation in retract "
-                "mode, then retry.",
+                message=(
+                    "cannot release memory occupation while a tensor weight update is in progress"
+                    if has_tx
+                    else "Memory was not released because requests are still "
+                    "running or queued. Finish them, or pause generation in retract "
+                    "mode, then retry."
+                ),
             )
 
         tags = recv_req.tags
@@ -636,18 +950,102 @@ class SchedulerWeightUpdaterManager:
             return CheckWeightsReqOutput(success=False, message=f"{e}")
 
     def save_remote_model(self, params):
-        if _is_later_dp_replica():
-            return
         url = params["url"]
-
-        self.tp_worker.model_runner.weight_exporter.save_remote_model(url)
-
-        if self.draft_worker is not None:
-            draft_url = params.get("draft_url", None)
-            assert draft_url is not None, (
-                "draft_url must be provided when draft model is enabled"
+        draft_url = params.get("draft_url", None)
+        phase = params.get("_phase", "validate_and_write")
+        if phase not in ("validate", "write", "validate_and_write"):
+            raise ValueError(f"Unknown save_remote_model phase: {phase!r}")
+        if self._session is not None or self.has_active_tensor_transaction():
+            raise ValueError(
+                "Cannot save_remote_model while a weight-update session or "
+                "tensor weight update is active; finish it and call "
+                "end_weight_update() first"
             )
-            self.draft_worker.model_runner.weight_exporter.save_remote_model(draft_url)
+
+        draft_runners = (
+            self.draft_worker.weight_update_runners()
+            if self.draft_worker is not None
+            else []
+        )
+        if len(draft_runners) > 1:
+            raise NotImplementedError(
+                "save_remote_model does not support multiple draft runners "
+                f"(got {len(draft_runners)})"
+            )
+        draft_runner = draft_runners[0][1] if draft_runners else None
+        draft_layout = (
+            self.draft_worker.draft_parallel_layout
+            if draft_runner is not None
+            else None
+        )
+        draft_tp_group = draft_layout.tp_group if draft_layout is not None else None
+        skip_draft = draft_runner is None or (
+            draft_tp_group is not None
+            and get_parallel().tp_rank != draft_tp_group.rank_in_group
+        )
+        if draft_runner is not None:
+            if draft_url is None:
+                raise ValueError(
+                    "draft_url must be provided when draft model is enabled"
+                )
+            if _remote_kv_namespace(url) == _remote_kv_namespace(draft_url):
+                raise ValueError(
+                    "url and draft_url must point to distinct remote KV namespaces"
+                )
+            from sglang.srt.speculative.spec_utils import (
+                draft_pp_context,
+                draft_tp_context,
+            )
+
+        skip = _is_later_dp_replica()
+        if phase in ("validate", "validate_and_write"):
+            error = None
+            if not skip:
+                parallel = get_parallel()
+                target_pre_write_global = phase == "validate" or parallel.pp_rank == 0
+                try:
+                    self.tp_worker.model_runner.weight_exporter.validate_save_remote_model(
+                        url, pre_write_global=target_pre_write_global
+                    )
+                    if not skip_draft:
+                        from sglang.srt.model_loader.loader import RemoteModelLoader
+
+                        RemoteModelLoader.check_distinct_save_targets(url, draft_url)
+                        with (
+                            draft_pp_context(),
+                            draft_tp_context(draft_layout)
+                            if draft_layout is not None
+                            else nullcontext(),
+                        ):
+                            draft_runner.weight_exporter.validate_save_remote_model(
+                                draft_url, pre_write_global=True
+                            )
+                except Exception as e:
+                    error = str(e)
+
+            errors = [
+                e for e in control_request_all_gather_object(error) if e is not None
+            ]
+            if errors:
+                raise ValueError("; ".join(dict.fromkeys(errors)))
+            if phase == "validate":
+                return
+
+        if skip:
+            return
+        self.tp_worker.model_runner.weight_exporter.save_remote_model(
+            url, _skip_prefix_check=True
+        )
+        if not skip_draft:
+            with (
+                draft_pp_context(),
+                draft_tp_context(draft_layout)
+                if draft_layout is not None
+                else nullcontext(),
+            ):
+                draft_runner.weight_exporter.save_remote_model(
+                    draft_url, _skip_prefix_check=True
+                )
 
     def save_sharded_model(self, params):
         if _is_later_dp_replica():
@@ -657,6 +1055,18 @@ class SchedulerWeightUpdaterManager:
             pattern=params["pattern"],
             max_size=params["max_size"],
         )
+
+
+def _remote_kv_namespace(url: str) -> Tuple[str, str, Optional[int], str]:
+    parsed = urlparse(url)
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "localhost").lower()
+    if host in ("127.0.0.1", "::1"):
+        host = "localhost"
+    port = parsed.port
+    if port is None and scheme == "redis":
+        port = 6379
+    return (scheme, host, port, parse_model_name(url))
 
 
 def _is_later_dp_replica() -> bool:

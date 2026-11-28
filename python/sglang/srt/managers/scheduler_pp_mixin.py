@@ -5,7 +5,7 @@ import time
 from collections import defaultdict, deque
 from contextlib import nullcontext
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Dict, List, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
 
 import torch
 import torch.distributed
@@ -21,7 +21,10 @@ from sglang.srt.distributed.pp_sync_window import PPSyncSendWindow
 from sglang.srt.environ import InvariantCheckLevel, envs
 from sglang.srt.layers.attention.linear.utils import pp_spec_stable_rows_enabled
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
-from sglang.srt.managers.io_struct import FlushCacheReqInput
+from sglang.srt.managers.io_struct import (
+    FlushCacheReqInput,
+    UpdateWeightsFromTensorReqOutput,
+)
 from sglang.srt.managers.mm_utils import strip_mm_features_for_pp_relay
 from sglang.srt.managers.overlap_utils import RelayPayload
 from sglang.srt.managers.req import Req
@@ -53,6 +56,7 @@ from sglang.srt.state_capturer.routed_experts import (
 from sglang.srt.utils import DynamicGradMode, point_to_point_pyobj
 from sglang.srt.utils.device import is_npu
 from sglang.srt.utils.invariants import expect_host, resolve_level
+from sglang.srt.utils.process_group import AsyncP2PPyobjReceiver, AsyncP2PSendReaper
 
 _is_npu = is_npu()
 logger = logging.getLogger(__name__)
@@ -66,6 +70,7 @@ if TYPE_CHECKING:
         ReleaseMemoryOccupationReqOutput,
         RpcReqInput,
         RpcReqOutput,
+        UpdateWeightsFromTensorReqInput,
     )
     from sglang.srt.managers.scheduler import Scheduler
     from sglang.srt.mem_cache.kv.alloc.forward_steps import ForwardLaunch
@@ -153,8 +158,15 @@ class SchedulerPPMixin:
     _pp_checked_allocator: Optional[ChainAllocator] = None
     _pp_capacity_digest: Optional[bytes] = None
     _pp_reqs_awaiting_verdict: Tuple[
-        Union[ReleaseMemoryOccupationReqInput, RpcReqInput], ...
+        Union[
+            ReleaseMemoryOccupationReqInput,
+            RpcReqInput,
+            UpdateWeightsFromTensorReqInput,
+        ],
+        ...,
     ] = ()
+    _pp_verdict_receiver: Optional[AsyncP2PPyobjReceiver] = None
+    _pp_verdict_send_reaper: Optional[AsyncP2PSendReaper] = None
 
     @DynamicGradMode()
     def event_loop_pp(self: Scheduler):
@@ -267,6 +279,8 @@ class SchedulerPPMixin:
                     if cur_batch:
                         self._pp_send_proxy_to_next_stage(result)
                 self._pp_answer_verdict_requests()
+                if self._pp_reqs_awaiting_verdict:
+                    server_is_idle = False
                 self._pp_finish_flush()
 
                 self.pp_outputs = next_pp_outputs
@@ -396,6 +410,8 @@ class SchedulerPPMixin:
                     if cur_batch:
                         self._pp_send_proxy_to_next_stage(result)
                 self._pp_answer_verdict_requests()
+                if self._pp_reqs_awaiting_verdict:
+                    server_is_idle = False
                 self._pp_finish_flush()
 
                 self.pp_outputs = next_pp_outputs
@@ -599,6 +615,8 @@ class SchedulerPPMixin:
                     if cur_batch and not cur_batch.forward_mode.is_prebuilt():
                         self._pp_send_proxy_to_next_stage(result)
                 self._pp_answer_verdict_requests()
+                if self._pp_reqs_awaiting_verdict:
+                    server_is_idle = False
                 self._pp_finish_flush()
 
                 self.pp_outputs = next_pp_outputs
@@ -646,7 +664,10 @@ class SchedulerPPMixin:
         return received
 
     def _pp_flush_idle(self: Scheduler) -> bool:
-        return self.is_fully_idle(ignore_waiting=self.pause_state.paused)
+        return not (
+            self.weight_updater is not None
+            and self.weight_updater.has_active_tensor_transaction()
+        ) and self.is_fully_idle(ignore_waiting=self.pause_state.paused)
 
     def _pp_flush_vote(self: Scheduler, values, *, across_stages=False):
         # A DP replica receives its own probe on the work channel. Only the
@@ -750,6 +771,8 @@ class SchedulerPPMixin:
         ] = defaultdict(deque)
         self._pp_capacity_send_work: List[P2PWork] = []
         self._pp_verdict_send_work: List[P2PWork] = []
+        self._pp_verdict_receiver = None
+        self._pp_verdict_send_reaper = None
         # Like the bootstrap poll forwards, the transfer-queue release decision
         # forwards stay un-waited for the PP loop's depth.
         self.pp_transfer_poll_send_window = PPSyncSendWindow(self.pp_loop_size)
@@ -959,44 +982,123 @@ class SchedulerPPMixin:
             )
         return p2p_work
 
+    def _pp_recv_verdict(self: Scheduler):
+        return self._pp_recv_pyobj_from_prev_stage(tag=_VERDICT_TAG)
+
     def _pp_pass_verdict(
         self: Scheduler,
-        output: Union[ReleaseMemoryOccupationReqOutput, RpcReqOutput],
-        recv_req: Union[ReleaseMemoryOccupationReqInput, RpcReqInput],
+        output: Union[
+            ReleaseMemoryOccupationReqOutput,
+            RpcReqOutput,
+            UpdateWeightsFromTensorReqOutput,
+        ],
+        recv_req: Union[
+            ReleaseMemoryOccupationReqInput,
+            RpcReqInput,
+            UpdateWeightsFromTensorReqInput,
+        ],
+        *,
+        prev_verdict: Optional[
+            Tuple[
+                bool,
+                Union[
+                    ReleaseMemoryOccupationReqOutput,
+                    RpcReqOutput,
+                    UpdateWeightsFromTensorReqOutput,
+                ],
+            ]
+        ] = None,
     ) -> None:
         """Fold this stage's verdict into the earlier stages' and send it on."""
         if self.pp_group.is_first_rank:
-            first_stage_ok = output.success
-            if first_stage_ok:
+            await_verdict = output.success or isinstance(
+                output, UpdateWeightsFromTensorReqOutput
+            )
+            if await_verdict:
                 self._pp_reqs_awaiting_verdict += (recv_req,)
+                parallel = get_parallel()
+                if parallel.attn_tp_rank == 0 and parallel.attn_cp_rank == 0:
+                    dp_offset = (
+                        parallel.attn_dp_rank
+                        * parallel.attn_cp_size
+                        * parallel.attn_tp_size
+                    )
+                    rank = parallel.pp_rank * parallel.tp_size + dp_offset
+                    prev_rank = (
+                        (parallel.pp_rank - 1) % parallel.pp_size
+                    ) * parallel.tp_size + dp_offset
+                    if self._pp_verdict_receiver is None:
+                        self._pp_verdict_receiver = AsyncP2PPyobjReceiver()
+                    self._pp_verdict_receiver.submit(
+                        rank,
+                        self.world_group.cpu_group,
+                        prev_rank,
+                        rank,
+                        tag=_VERDICT_TAG,
+                    )
             else:
-                # Answer a failure at once: a release fails on a busy pipeline,
-                # which stalls if this stage waits on a later one.
                 self.send_control_output(output, recv_req)
         else:
-            first_stage_ok, earlier = self._pp_recv_pyobj_from_prev_stage(
-                tag=_VERDICT_TAG
+            await_verdict, earlier = (
+                prev_verdict
+                if prev_verdict is not None
+                else self._pp_recv_pyobj_from_prev_stage(tag=_VERDICT_TAG)
             )
-            if not earlier.success:
+            if isinstance(output, UpdateWeightsFromTensorReqOutput):
+                if not earlier.success and not output.success:
+                    msgs = dict.fromkeys(
+                        m for m in (earlier.message, output.message) if m
+                    )
+                    output = UpdateWeightsFromTensorReqOutput(
+                        success=False, message=" | ".join(msgs)
+                    )
+                elif not earlier.success:
+                    output = earlier
+            elif not earlier.success:
                 output = earlier
         if not self.pp_group.is_last_rank:
             self._pp_verdict_send_work += self._pp_send_pyobj_to_next_stage(
-                [first_stage_ok, output],
+                [await_verdict, output],
                 async_send=True,
                 tag=_VERDICT_TAG,
             )
-        elif first_stage_ok:
-            # Blocking: a verdict is awaited only on an idle pipeline (a release
-            # succeeds only then, and an Engine RPC cannot overlap generation),
-            # and the first stage receives it at the end of its iteration.
-            self._pp_send_pyobj_to_next_stage([output], tag=_VERDICT_TAG)
+        elif await_verdict:
+            works = self._pp_send_pyobj_to_next_stage(
+                [output],
+                async_send=True,
+                tag=_VERDICT_TAG,
+            )
+            if works:
+                if self._pp_verdict_send_reaper is None:
+                    self._pp_verdict_send_reaper = AsyncP2PSendReaper()
+                self._pp_verdict_send_reaper.submit(works)
+
+    def _pp_poll_verdict_from_prev_stage(self: Scheduler) -> Tuple[bool, Any]:
+        parallel = get_parallel()
+        if parallel.attn_tp_rank == 0 and parallel.attn_cp_rank == 0:
+            if self._pp_verdict_receiver is None:
+                state = (False, True, None)
+            else:
+                ready, ok, payload = self._pp_verdict_receiver.poll()
+                state = (ready, ok, payload if ok else str(payload))
+        else:
+            state = None
+        ready, ok, payload = attn_cp_tp_broadcast_pyobj(state)
+        if ready and not ok:
+            raise RuntimeError(f"PP verdict receive failed: {payload}")
+        return ready, payload
 
     def _pp_answer_verdict_requests(self: Scheduler) -> None:
-        """Blocks on the last stage, so runs after the iteration's sends."""
-        for recv_req in self._pp_reqs_awaiting_verdict:
-            (verdict,) = self._pp_recv_pyobj_from_prev_stage(tag=_VERDICT_TAG)
+        if not self._pp_reqs_awaiting_verdict:
+            return
+        while self._pp_reqs_awaiting_verdict:
+            ready, data = self._pp_poll_verdict_from_prev_stage()
+            if not ready:
+                break
+            recv_req = self._pp_reqs_awaiting_verdict[0]
+            self._pp_reqs_awaiting_verdict = self._pp_reqs_awaiting_verdict[1:]
+            (verdict,) = data
             self.send_control_output(verdict, recv_req)
-        self._pp_reqs_awaiting_verdict = ()
 
     def _pp_recv_pyobj_from_prev_stage(self: Scheduler, tag: int = 0):
         if get_parallel().attn_tp_rank == 0 and get_parallel().attn_cp_rank == 0:

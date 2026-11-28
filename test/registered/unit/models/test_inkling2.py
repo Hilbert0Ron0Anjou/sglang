@@ -4,17 +4,17 @@ import base64
 import copy
 import io
 import sys
+from contextlib import contextmanager
 from types import SimpleNamespace
 
 import pytest
 import torch
+import torch.nn.functional as F
 from PIL import Image
 from safetensors.torch import load, save
 from torch import nn
 
-from sglang.srt.configs.inkling2 import (
-    Inkling2ModelConfig,
-)
+from sglang.srt.configs.inkling2 import Inkling2ModelConfig
 from sglang.srt.layers import logits_processor as logits_module
 from sglang.srt.layers.logits_processor import LogitsMetadata
 from sglang.srt.layers.quantization.inkling2 import Inkling2QuantConfig
@@ -26,13 +26,21 @@ from sglang.srt.models.inkling2 import (
 )
 from sglang.srt.models.inkling2_vision import Inkling2VisionEncoder
 from sglang.srt.models.inkling_common import inkling2_moe as moe
+from sglang.srt.models.inkling_common.inkling2_attn import (
+    SLICED_QKVR_MIN_TOKENS,
+    AttentionSources,
+    Inkling2Attention,
+)
 from sglang.srt.multimodal.inkling2 import Inkling2ImageProcessor
 from sglang.srt.multimodal.media_io import ImageData
 from sglang.srt.parser.inkling_renderer import render_inkling_messages
 from sglang.srt.parser.inkling_tokenizer import IMAGE_TOKEN_ID
+from sglang.srt.runtime_context import SpawnRanks, override_platform, reset_context
+from sglang.srt.server_args import ServerArgs
 from sglang.srt.utils.device import is_host_cpu_arm64
 from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
 from sglang.test.inkling2_test_utils import precision_group
+from sglang.test.parallel_groups import publish
 
 register_cpu_ci(est_time=60, suite="base-a-test-cpu")
 register_cuda_ci(est_time=37, stage="base-c", runner_config="4-gpu-gb300")
@@ -603,6 +611,1395 @@ def test_epd_rebuild_matches_colocated_expansion():
         )
     with pytest.raises(ValueError, match="images only"):
         build_encoder_inputs(images, Modality.VIDEO)
+
+
+@contextmanager
+def _qkvr_target(
+    *,
+    tp_rank: int = 0,
+    tp_size: int = 1,
+    q_bias: bool = False,
+    d_rel: int = 1,
+):
+    config = Inkling2ModelConfig(
+        hidden_size=16,
+        num_hidden_layers=1,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=4,
+        d_rel=d_rel,
+        rel_extent=16,
+        sliding_window_size=16,
+        q_bias=q_bias,
+        o_bias=False,
+        local_layer_ids=[],
+        n_layers_per_attn_res_block=1,
+        n_routed_experts=2,
+        num_experts_per_tok=1,
+    )
+    reset_context()
+    try:
+        publish(
+            ServerArgs(model_path="dummy", device="cpu", tp_size=tp_size),
+            role="test",
+            ranks=SpawnRanks(world_rank=tp_rank),
+        )
+        with (
+            override_platform(is_sm120=False, is_sm90=False),
+            set_default_torch_dtype(torch.float32),
+        ):
+            attn = Inkling2Attention(
+                config, layer_id=0, is_local=False, prefix="llm.layers.0.attn"
+            )
+        target = Inkling2ForConditionalGeneration.__new__(
+            Inkling2ForConditionalGeneration
+        )
+        nn.Module.__init__(target)
+        target.visual, target.quant_config = None, None
+        target.llm = nn.Module()
+        layer = nn.Module()
+        layer.attn = nn.Module()
+        layer.attn.kvqr = attn.kvqr
+        target.llm.layers = nn.ModuleList([layer])
+        yield target, attn
+    finally:
+        reset_context()
+
+
+def _dyadic(shape, *, seed: int, denom: float):
+    gen = torch.Generator().manual_seed(seed)
+    return torch.randint(-7, 8, shape, generator=gen, dtype=torch.float32) / denom
+
+
+def _raw_qkvr_tensors(*, d_rel: int = 1, seed: int = 0):
+    specs = (
+        ("wq_du", 16),
+        ("wk_dv", 8),
+        ("wv_dv", 8),
+        ("wr_du", 4 * d_rel),
+        ("gate_attn", 16),
+        ("attn_sink_proj", 4),
+    )
+    weights = {
+        name: _dyadic((rows, 16), seed=seed + i + 1, denom=4.0)
+        for i, (name, rows) in enumerate(specs)
+    }
+    biases = {
+        name: _dyadic((rows,), seed=seed + 100 + i + 1, denom=8.0)
+        for i, (name, rows) in enumerate(specs)
+    }
+    return specs, weights, biases
+
+
+def _reference_project_sources(
+    sources, specs, weights, biases, *, tp_rank: int, tp_size: int, active_biases
+):
+    src_by_proj = {
+        "wq_du": sources.q,
+        "wk_dv": sources.k,
+        "wv_dv": sources.v,
+        "wr_du": sources.q,
+        "gate_attn": sources.q,
+        "attn_sink_proj": sources.q,
+    }
+    expected = []
+    for name, _ in specs:
+        w_rank = weights[name].chunk(tp_size, dim=0)[tp_rank]
+        b_rank = (
+            biases[name].chunk(tp_size, dim=0)[tp_rank]
+            if name in active_biases
+            else None
+        )
+        expected.append(F.linear(src_by_proj[name], w_rank, b_rank))
+    return tuple(expected)
+
+
+def _named_qkvr_entries(specs, weights, biases, *, q_bias: bool):
+    entries = [
+        (f"model.llm.layers.0.attn.{name}.weight", weights[name]) for name, _ in specs
+    ]
+    if q_bias:
+        entries.append(("model.llm.layers.0.attn.wq_du.bias", biases["wq_du"]))
+    return entries
+
+
+def _legacy_packed_qkvr_entries(
+    specs,
+    weights,
+    biases,
+    *,
+    q_bias: bool,
+    pad_rows: int = 0,
+    q_bias_only: bool = False,
+):
+    packed_w = torch.cat([weights[name] for name, _ in specs], dim=0)
+    if pad_rows:
+        packed_w = torch.cat(
+            [packed_w, torch.full((pad_rows, packed_w.shape[1]), 99.0)], dim=0
+        )
+    entries = [("model.llm.layers.0.attn.qkvr.weight", packed_w)]
+    if q_bias:
+        if q_bias_only:
+            packed_b = biases["wq_du"]
+        else:
+            packed_b = torch.cat([biases[name] for name, _ in specs], dim=0)
+            if pad_rows:
+                packed_b = torch.cat([packed_b, torch.full((pad_rows,), 99.0)], dim=0)
+        entries.append(("model.llm.layers.0.attn.qkvr.bias", packed_b))
+    return entries
+
+
+def _assert_project_sources_matches(
+    attn,
+    sources,
+    specs,
+    weights,
+    biases,
+    *,
+    tp_rank: int,
+    tp_size: int,
+    local_stride: int,
+    active_biases,
+):
+    with override_platform(is_sm120=False), torch.inference_mode():
+        actual = attn._project_sources(sources)
+        expected = _reference_project_sources(
+            sources,
+            specs,
+            weights,
+            biases,
+            tp_rank=tp_rank,
+            tp_size=tp_size,
+            active_biases=active_biases,
+        )
+    assert all(t.stride() == (local_stride, 1) for t in actual)
+    for got, want in zip(actual, expected, strict=True):
+        assert torch.equal(got, want)
+
+
+@pytest.mark.parametrize(
+    "tp_size,d_rel,checkpoint_format,q_bias",
+    [
+        (1, 1, "named", False),
+        (1, 1, "named", True),
+        (2, 1, "named", True),
+        (2, 1, "legacy_unpadded", False),
+        (1, 1, "legacy_unpadded", True),
+        (2, 1, "legacy_unpadded", True),
+        (2, 1, "legacy_padded", True),
+        (2, 4, "legacy_tp1_padded", True),
+        (1, 1, "legacy_tp2_padded", True),
+    ],
+)
+def test_qkvr_load_and_project_sources_matches_per_projection_linear(
+    tp_size, d_rel, checkpoint_format, q_bias
+):
+    specs, weights, biases = _raw_qkvr_tensors(d_rel=d_rel, seed=11)
+    sum_6 = sum(rows for _, rows in specs)
+    local_sum = sum_6 // tp_size
+    local_pad = -local_sum % 8
+    local_stride = local_sum + local_pad
+    if checkpoint_format == "named":
+        entries = _named_qkvr_entries(specs, weights, biases, q_bias=q_bias)
+        active_biases = {"wq_du"} if q_bias else set()
+    else:
+        pad_rows = (
+            0
+            if checkpoint_format == "legacy_unpadded"
+            else -sum_6 % 8
+            if checkpoint_format == "legacy_tp1_padded"
+            else 2 * (-(sum_6 // 2) % 8)
+            if checkpoint_format == "legacy_tp2_padded"
+            else local_pad * tp_size
+        )
+        entries = _legacy_packed_qkvr_entries(
+            specs, weights, biases, q_bias=q_bias, pad_rows=pad_rows
+        )
+        active_biases = {name for name, _ in specs} if q_bias else set()
+
+    expected_loaded = {"llm.layers.0.attn.kvqr.weight"} | (
+        {"llm.layers.0.attn.kvqr.bias"} if q_bias else set()
+    )
+    xq = _dyadic((5, 16), seed=501, denom=2.0)
+    xk = _dyadic((5, 16), seed=502, denom=2.0)
+    xv = _dyadic((5, 16), seed=503, denom=2.0)
+    empty = torch.empty((0, 16), dtype=torch.float32)
+
+    for tp_rank in range(tp_size):
+        with _qkvr_target(
+            tp_rank=tp_rank, tp_size=tp_size, q_bias=q_bias, d_rel=d_rel
+        ) as (target, attn):
+            assert target.load_weights(entries) == expected_loaded
+            if local_pad:
+                assert not attn.kvqr.weight[-local_pad:].any()
+                if q_bias:
+                    assert not attn.kvqr.bias[-local_pad:].any()
+
+            for sources in (
+                AttentionSources(xq, xk, xv),
+                AttentionSources(xq, xq, xq),
+                AttentionSources(xq, xq, xv),
+                AttentionSources(empty, empty.clone(), empty.clone()),
+            ):
+                _assert_project_sources_matches(
+                    attn,
+                    sources,
+                    specs,
+                    weights,
+                    biases,
+                    tp_rank=tp_rank,
+                    tp_size=tp_size,
+                    local_stride=local_stride,
+                    active_biases=active_biases,
+                )
+
+            if q_bias and checkpoint_format == "legacy_unpadded":
+                w_ptr, b_ptr = attn.kvqr.weight.data_ptr(), attn.kvqr.bias.data_ptr()
+                sources = AttentionSources(xq, xk, xv)
+                _, w2, b2 = _raw_qkvr_tensors(d_rel=d_rel, seed=211)
+                target.load_weights(_named_qkvr_entries(specs, w2, b2, q_bias=True))
+                assert attn.kvqr.weight.data_ptr() == w_ptr
+                assert attn.kvqr.bias.data_ptr() == b_ptr
+                _assert_project_sources_matches(
+                    attn,
+                    sources,
+                    specs,
+                    w2,
+                    b2,
+                    tp_rank=tp_rank,
+                    tp_size=tp_size,
+                    local_stride=local_stride,
+                    active_biases={"wq_du"},
+                )
+                target.load_weights(entries)
+                _, w3, b3 = _raw_qkvr_tensors(d_rel=d_rel, seed=311)
+                target.load_weights(
+                    _legacy_packed_qkvr_entries(
+                        specs, w3, b3, q_bias=True, q_bias_only=True
+                    )
+                )
+                assert attn.kvqr.bias.data_ptr() == b_ptr
+                _assert_project_sources_matches(
+                    attn,
+                    sources,
+                    specs,
+                    w3,
+                    b3,
+                    tp_rank=tp_rank,
+                    tp_size=tp_size,
+                    local_stride=local_stride,
+                    active_biases={"wq_du"},
+                )
+
+
+def test_qkvr_load_weights_rejects_invalid_and_mixed_checkpoints():
+    """Malformed qkvr checkpoints fail loudly instead of silently padding."""
+    specs, weights, biases = _raw_qkvr_tensors(d_rel=1, seed=31)
+    named = _named_qkvr_entries(specs, weights, biases, q_bias=False)
+    packed = _legacy_packed_qkvr_entries(specs, weights, biases, q_bias=False)
+    sum_6 = packed[0][1].shape[0]
+    q_full = weights["wq_du"].shape[0]
+    qkvr_w = "model.llm.layers.0.attn.qkvr.weight"
+    kvqr_w = "model.llm.layers.0.attn.kvqr.weight"
+    wq_w = "model.llm.layers.0.attn.wq_du.weight"
+
+    for bad_entries, match in (
+        ([named[0], packed[0]], "mixes packed and unpacked"),
+        ([packed[0], named[0]], "mixes packed and unpacked"),
+        ([packed[0], packed[0]], "Repeated checkpoint tensor"),
+        ([named[0], named[0]], "Repeated checkpoint tensor"),
+        (named[:-1], "Missing checkpoint tensors"),
+        ([(qkvr_w, torch.tensor(0.0))], "expected ndim"),
+        ([(qkvr_w, torch.zeros(sum_6, 15))], "expected ndim"),
+        ([(qkvr_w, torch.zeros(sum_6 - 1, 16))], "unexpected packed qkvr rows"),
+        ([(kvqr_w, torch.zeros(sum_6, 16))], "Unsupported packed runtime tensor"),
+        ([(wq_w, torch.zeros(q_full - 1, 16))], "expected shape"),
+        ([(wq_w, torch.zeros(q_full, 15))], "expected shape"),
+    ):
+        with _qkvr_target(tp_rank=0, tp_size=2, q_bias=False) as (target, _):
+            with pytest.raises(ValueError, match=match):
+                target.load_weights(bad_entries)
+
+    with _qkvr_target(tp_rank=0, tp_size=2, q_bias=True) as (target, _):
+        with pytest.raises(ValueError, match="Missing checkpoint tensors"):
+            target.load_weights(
+                [*named, ("model.llm.layers.0.attn.wk_dv.bias", biases["wk_dv"])]
+            )
+
+    with _qkvr_target(tp_rank=0, tp_size=2, q_bias=True) as (target, _):
+        with pytest.raises(ValueError, match="expected shape"):
+            target.load_weights(
+                [
+                    *named,
+                    ("model.llm.layers.0.attn.wq_du.bias", torch.zeros(q_full - 1)),
+                ]
+            )
+
+    with _qkvr_target(tp_rank=0, tp_size=1, q_bias=False, d_rel=4) as (target, _):
+        with pytest.raises(ValueError, match="unexpected packed qkvr rows"):
+            target.load_weights([(qkvr_w, torch.zeros(96, 16))])
+
+
+def _assert_cuda_3slice_prefill(target, attn, specs, biases, monkeypatch):
+    int_weights = {
+        name: torch.randint(
+            -2,
+            3,
+            (rows, 16),
+            generator=torch.Generator().manual_seed(700 + i),
+            dtype=torch.float32,
+        )
+        for i, (name, rows) in enumerate(specs)
+    }
+    target.load_weights(_named_qkvr_entries(specs, int_weights, biases, q_bias=False))
+    attn.to(device="cuda", dtype=torch.bfloat16)
+    w_cuda = attn.kvqr.weight
+    m_min = SLICED_QKVR_MIN_TOKENS
+    xq_c = torch.randint(
+        -1, 2, (m_min, 16), generator=torch.Generator().manual_seed(710)
+    ).to(device="cuda", dtype=torch.bfloat16)
+    xk_c = torch.randint(
+        -1, 2, (m_min, 16), generator=torch.Generator().manual_seed(711)
+    ).to(device="cuda", dtype=torch.bfloat16)
+    xv_c = torch.randint(
+        -1, 2, (m_min, 16), generator=torch.Generator().manual_seed(712)
+    ).to(device="cuda", dtype=torch.bfloat16)
+    src_min = AttentionSources(xq_c, xk_c, xv_c)
+    src_below = AttentionSources(
+        xq_c[: m_min - 1], xk_c[: m_min - 1], xv_c[: m_min - 1]
+    )
+
+    def _fail_forward(*args, **kwargs):
+        raise AssertionError("must use sliced prefill")
+
+    with torch.inference_mode():
+        assert attn._can_use_qkvr_fast_path()
+        handle = nn.modules.module.register_module_forward_hook(lambda m, i, o: o)
+        try:
+            assert not attn._can_use_qkvr_fast_path()
+        finally:
+            handle.remove()
+        assert attn._can_slice_qkvr_prefill(
+            sources=src_min, weight=w_cuda, bias=None, v_lo=4, q_lo=8
+        )
+        assert not attn._can_slice_qkvr_prefill(
+            sources=src_below, weight=w_cuda, bias=None, v_lo=4, q_lo=8
+        )
+        assert not attn._can_slice_qkvr_prefill(
+            sources=src_min,
+            weight=w_cuda,
+            bias=torch.zeros(w_cuda.shape[0], device="cuda", dtype=torch.bfloat16),
+            v_lo=4,
+            q_lo=8,
+        )
+        assert not attn._can_slice_qkvr_prefill(
+            sources=AttentionSources(xq_c.t().contiguous().t(), xk_c, xv_c),
+            weight=w_cuda,
+            bias=None,
+            v_lo=4,
+            q_lo=8,
+        )
+        assert not attn._can_slice_qkvr_prefill(
+            sources=AttentionSources(xq_c[:1].expand(m_min, 16), xk_c, xv_c),
+            weight=w_cuda,
+            bias=None,
+            v_lo=4,
+            q_lo=8,
+        )
+        with torch.autocast("cuda", dtype=torch.float16):
+            assert not attn._can_slice_qkvr_prefill(
+                sources=src_min, weight=w_cuda, bias=None, v_lo=4, q_lo=8
+            )
+        with override_platform(is_sm120=True), monkeypatch.context() as mp:
+            mp.setattr(attn.kvqr, "forward", _fail_forward)
+            actual = attn._project_sources(src_min)
+        w_cuda_ref = {
+            name: w.to(device="cuda", dtype=torch.bfloat16)
+            for name, w in int_weights.items()
+        }
+        expected = _reference_project_sources(
+            src_min,
+            specs,
+            w_cuda_ref,
+            biases,
+            tp_rank=1,
+            tp_size=2,
+            active_biases=set(),
+        )
+        assert all(t.stride() == (w_cuda.shape[0], 1) for t in actual)
+        for got, want in zip(actual, expected, strict=True):
+            assert torch.equal(got, want)
+    with torch.enable_grad():
+        assert not attn._can_slice_qkvr_prefill(
+            sources=AttentionSources(xq_c.clone().requires_grad_(True), xk_c, xv_c),
+            weight=w_cuda,
+            bias=None,
+            v_lo=4,
+            q_lo=8,
+        )
+
+
+def test_qkvr_3slice_prefill_parity_and_guards(monkeypatch):
+    specs, weights, biases = _raw_qkvr_tensors(d_rel=1, seed=41)
+    entries = _named_qkvr_entries(specs, weights, biases, q_bias=False)
+    with _qkvr_target(tp_rank=1, tp_size=2, q_bias=False) as (target, attn):
+        target.load_weights(entries)
+        sources = AttentionSources(
+            _dyadic((5, 20), seed=601, denom=2.0)[:, :16],
+            _dyadic((5, 20), seed=611, denom=2.0)[:, :16],
+            _dyadic((5, 20), seed=621, denom=2.0)[:, :16],
+        )
+        with torch.inference_mode():
+            projected = attn._project_qkvr_3src_sliced(
+                sources=sources, weight=attn.kvqr.weight, v_lo=4, q_lo=8
+            )
+            actual = attn._split_qkvr(projected)
+            expected = _reference_project_sources(
+                sources,
+                specs,
+                weights,
+                biases,
+                tp_rank=1,
+                tp_size=2,
+                active_biases=set(),
+            )
+        assert all(t.stride() == (projected.shape[1], 1) for t in actual)
+        for got, want in zip(actual, expected, strict=True):
+            assert torch.equal(got, want)
+
+        cpu_src = AttentionSources(
+            torch.zeros((SLICED_QKVR_MIN_TOKENS, 16), dtype=torch.bfloat16),
+            torch.zeros((SLICED_QKVR_MIN_TOKENS, 16), dtype=torch.bfloat16),
+            torch.zeros((SLICED_QKVR_MIN_TOKENS, 16), dtype=torch.bfloat16),
+        )
+        assert not attn._can_slice_qkvr_prefill(
+            sources=cpu_src,
+            weight=attn.kvqr.weight.to(torch.bfloat16),
+            bias=None,
+            v_lo=4,
+            q_lo=8,
+        )
+
+        if torch.cuda.is_available():
+            _assert_cuda_3slice_prefill(target, attn, specs, biases, monkeypatch)
+
+
+def test_kvqr_raw_loaders_fail_fast_on_mixed_keys_and_nccl_uses_canonical_wire(
+    tmp_path, monkeypatch
+):
+    """Renaming qkvr -> kvqr rejects mixed-version keyed stores in both directions,
+    while positional NCCL remote_instance transfers stay canonical across old/new peers."""
+    from contextlib import nullcontext
+
+    from safetensors.torch import save_file
+
+    from sglang.srt.configs.load_config import LoadConfig
+    from sglang.srt.connector import ConnectorType
+    from sglang.srt.managers.scheduler_components import (
+        weight_updater as sched_weight_updater_mod,
+    )
+    from sglang.srt.managers.scheduler_components.weight_updater import (
+        SchedulerWeightUpdaterManager,
+        _WeightUpdateSession,
+    )
+    from sglang.srt.model_executor.model_runner_components import (
+        weight_updater as weight_updater_mod,
+    )
+    from sglang.srt.model_executor.model_runner_components.weight_exporter import (
+        WeightExporter,
+    )
+    from sglang.srt.model_executor.model_runner_components.weight_updater import (
+        WeightUpdater,
+        _model_load_weights_direct,
+    )
+    from sglang.srt.model_loader import loader as loader_mod
+    from sglang.srt.model_loader.loader import (
+        PreshardedModelLoader,
+        RemoteInstanceModelLoader,
+        RemoteModelLoader,
+        ShardedStateLoader,
+    )
+    from sglang.srt.runtime_context import get_parallel
+
+    monkeypatch.setattr(loader_mod, "_get_quantization_config", lambda *_: None)
+    monkeypatch.setattr(loader_mod, "post_load_weights", lambda *_: None)
+    monkeypatch.setattr(loader_mod.current_platform, "synchronize", lambda: None)
+    monkeypatch.setattr(loader_mod.current_platform, "empty_cache", lambda: None)
+    monkeypatch.setattr(
+        weight_updater_mod, "monkey_patch_torch_reductions", lambda: None
+    )
+    monkeypatch.setattr(
+        sched_weight_updater_mod, "control_request_barrier", lambda: None
+    )
+    monkeypatch.setattr(
+        sched_weight_updater_mod,
+        "control_request_all_gather_object",
+        lambda obj: [obj],
+    )
+
+    specs, weights, biases = _raw_qkvr_tensors(d_rel=1, seed=53)
+    entries = _named_qkvr_entries(specs, weights, biases, q_bias=True)
+    xq = _dyadic((4, 16), seed=801, denom=2.0)
+    xk = _dyadic((4, 16), seed=802, denom=2.0)
+    xv = _dyadic((4, 16), seed=803, denom=2.0)
+    sources = AttentionSources(xq, xk, xv)
+
+    def _legacy_key_model(canonical_state):
+        # Exact mirror of the kvqr-only target with legacy `.attn.qkvr.` parameter names.
+        m = nn.Module()
+        m.llm = nn.Module()
+        layer = nn.Module()
+        layer.attn = nn.Module()
+        layer.attn.qkvr = nn.Module()
+        layer.attn.qkvr.weight = nn.Parameter(
+            torch.zeros_like(canonical_state["llm.layers.0.attn.qkvr.weight"]),
+            requires_grad=False,
+        )
+        layer.attn.qkvr.bias = nn.Parameter(
+            torch.zeros_like(canonical_state["llm.layers.0.attn.qkvr.bias"]),
+            requires_grad=False,
+        )
+        m.llm.layers = nn.ModuleList([layer])
+        return m
+
+    class _MemKVClient:
+        def __init__(self):
+            self.store = {}
+
+        def set(self, key, tensor):
+            self.store[key] = tensor.detach().clone()
+
+        def setstr(self, key, obj):
+            self.store[key] = obj
+
+        def list(self, prefix):
+            return [k for k in self.store if k.startswith(prefix)]
+
+        def weight_iterator(self, rank):
+            prefix = f"m/keys/rank_{rank}/"
+            for k, v in list(self.store.items()):
+                if k.startswith(prefix):
+                    yield k[len(prefix) :], v.clone()
+
+    for tp_size in (1, 2):
+        for tp_rank in range(tp_size):
+            monkeypatch.setattr(
+                loader_mod, "_checkpoint_shard_rank", lambda r=tp_rank: r
+            )
+            sharded_dir = tmp_path / f"sharded_tp{tp_size}_r{tp_rank}"
+            sharded_dir.mkdir()
+            legacy_dir = tmp_path / f"legacy_tp{tp_size}_r{tp_rank}"
+            legacy_dir.mkdir()
+            kv_client = _MemKVClient()
+            monkeypatch.setattr(
+                loader_mod,
+                "create_remote_connector",
+                lambda *_, c=kv_client: nullcontext(c),
+            )
+            monkeypatch.setattr(
+                loader_mod, "get_connector_type", lambda *_: ConnectorType.KV
+            )
+
+            # Build seed model, save sharded + Redis dumps, and capture canonical NCCL wire.
+            with _qkvr_target(tp_rank=tp_rank, tp_size=tp_size, q_bias=True) as (
+                seed_model,
+                seed_attn,
+            ):
+                seed_model.load_weights(entries)
+                expected_w = seed_attn.kvqr.weight.detach().clone()
+                expected_b = seed_attn.kvqr.bias.detach().clone()
+                local_stride = sum(seed_attn.split_sizes)
+                canonical_state = {
+                    "llm.layers.0.attn.qkvr.weight": seed_attn.kvqr_to_canonical(
+                        expected_w
+                    ),
+                    "llm.layers.0.attn.qkvr.bias": seed_attn.kvqr_to_canonical(
+                        expected_b
+                    ),
+                }
+                # Presharded structural signature automatically distinguishes kvqr vs qkvr.
+                new_sig = PreshardedModelLoader._hash_structural_signature(
+                    sorted(
+                        (k, tuple(v.shape), str(v.dtype))
+                        for k, v in seed_model.state_dict().items()
+                    )
+                )
+                old_sig = PreshardedModelLoader._hash_structural_signature(
+                    sorted(
+                        (k, tuple(v.shape), str(v.dtype))
+                        for k, v in canonical_state.items()
+                    )
+                )
+                assert new_sig != old_sig
+
+                ShardedStateLoader.save_model(seed_model, str(sharded_dir))
+                RemoteModelLoader.save_model(
+                    seed_model, str(sharded_dir), "redis://host:6379/m"
+                )
+                saved_kv_keys = set(kv_client.store)
+                RemoteModelLoader.save_model(
+                    seed_model, str(sharded_dir), "redis://host:6379/m"
+                )
+                assert set(kv_client.store) == saved_kv_keys
+                # Re-saving at an old Redis URL rejects stale qkvr keys before writing.
+                old_kv = _MemKVClient()
+                for k, v in canonical_state.items():
+                    old_kv.set(f"m/keys/rank_{tp_rank}/{k}", v)
+                old_kv_keys = set(old_kv.store)
+                monkeypatch.setattr(
+                    loader_mod,
+                    "create_remote_connector",
+                    lambda *_, c=old_kv: nullcontext(c),
+                )
+                with pytest.raises(ValueError, match=r"fresh URL"):
+                    RemoteModelLoader.save_model(
+                        seed_model, str(sharded_dir), "redis://host:6379/m"
+                    )
+                assert set(old_kv.store) == old_kv_keys
+                save_file(
+                    canonical_state,
+                    str(
+                        legacy_dir
+                        / ShardedStateLoader.DEFAULT_PATTERN.format(
+                            rank=tp_rank, part=0
+                        )
+                    ),
+                )
+
+                # Mount full Inkling2Attention for direct update, NCCL, and transfer_engine tests.
+                seed_model.llm.layers[0].attn = seed_attn
+                seed_attn.wo_ud.weight.data.fill_(1.25)
+                orig_wo_ud = seed_attn.wo_ud.weight.detach().clone()
+                direct_updater = WeightUpdater(
+                    tp_rank=tp_rank,
+                    device="cpu",
+                    gpu_id=0,
+                    model_config=None,
+                    custom_weight_loaders={},
+                    get_model=lambda m=seed_model: m,
+                    update_model_fields=lambda *args, **kwargs: None,
+                    recapture_cuda_graph=lambda: None,
+                    get_model_runner=lambda: None,
+                )
+                bad_direct_batch = [
+                    (
+                        "llm.layers.0.attn.wo_ud.weight",
+                        torch.full_like(orig_wo_ud, 7.0),
+                    ),
+                    (
+                        "llm.layers.0.attn.qkvr.weight",
+                        canonical_state["llm.layers.0.attn.qkvr.weight"],
+                    ),
+                ]
+                if tp_size == 1:
+                    flush_called = False
+
+                    def _flush_cache(**kwargs):
+                        nonlocal flush_called
+                        flush_called = True
+                        return True
+
+                    with get_parallel().override(
+                        tp_group=SimpleNamespace(cpu_group=None)
+                    ):
+                        manager = SchedulerWeightUpdaterManager(
+                            tp_worker=SimpleNamespace(
+                                model_runner=SimpleNamespace(
+                                    device="cpu", weight_updater=direct_updater
+                                ),
+                                weight_update_runners=lambda u=direct_updater: [
+                                    ("target", SimpleNamespace(weight_updater=u))
+                                ],
+                                deserialize_own_rank=lambda payloads, b=bad_direct_batch: (
+                                    b
+                                ),
+                            ),
+                            draft_worker=None,
+                            memory_saver_adapter=None,
+                            flush_cache=_flush_cache,
+                            is_fully_idle=lambda **kwargs: True,
+                            scheduler=SimpleNamespace(
+                                record_weight_version_change=lambda new_version: None,
+                                wait_for_launched_forward=lambda: None,
+                            ),
+                        )
+                    manager._session = _WeightUpdateSession(selector="all")
+                    sched_out = manager.update_weights_from_tensor(
+                        SimpleNamespace(
+                            serialized_named_tensors=[b""],
+                            load_format="direct",
+                            selector="all",
+                            weight_version=None,
+                            flush_cache=True,
+                            torch_empty_cache=False,
+                        )
+                    )
+                    assert not sched_out.success
+                    assert "llm.layers.0.attn.qkvr.weight" in sched_out.message
+                    assert not flush_called
+                    assert torch.equal(seed_attn.wo_ud.weight, orig_wo_ud)
+
+                ok, msg = direct_updater.update_weights_from_tensor(
+                    bad_direct_batch, load_format="direct"
+                )
+                assert not ok
+                assert "llm.layers.0.attn.qkvr.weight" in msg
+                assert torch.equal(seed_attn.wo_ud.weight, orig_wo_ud)
+                with pytest.raises(
+                    KeyError, match=r"llm\.layers\.0\.attn\.qkvr\.weight"
+                ):
+                    _model_load_weights_direct(seed_model, bad_direct_batch)
+                assert torch.equal(seed_attn.wo_ud.weight, orig_wo_ud)
+                updated_wo_ud = torch.full_like(orig_wo_ud, 2.5)
+                ok, msg = direct_updater.update_weights_from_tensor(
+                    [("llm.layers.0.attn.wo_ud.weight", updated_wo_ud)],
+                    load_format="direct",
+                )
+                assert ok, msg
+                assert torch.equal(seed_attn.wo_ud.weight, updated_wo_ud)
+                seed_attn.wo_ud.weight.data.copy_(orig_wo_ud)
+                te_loader = RemoteInstanceModelLoader(
+                    LoadConfig(
+                        load_format="remote_instance",
+                        remote_instance_weight_loader_backend="transfer_engine",
+                    )
+                )
+                rdma_called = False
+
+                class _FakeTE:
+                    def batch_transfer_sync_read(self, *args):
+                        nonlocal rdma_called
+                        rdma_called = True
+                        return 0
+
+                # New transfer_engine client rejects pre-upgrade seed (qkvr keys).
+                legacy_te_info = {
+                    k.replace(".attn.kvqr.", ".attn.qkvr."): (
+                        1000 + i,
+                        v.numel(),
+                        v.element_size(),
+                    )
+                    for i, (k, v) in enumerate(seed_model.named_parameters())
+                }
+                monkeypatch.setattr(
+                    loader_mod,
+                    "get_remote_instance_transfer_engine_info_per_rank",
+                    lambda *_, info=legacy_te_info: ("sess", info),
+                )
+                assert not te_loader.load_model_from_remote_instance_by_transfer_engine(
+                    seed_model, _FakeTE(), "http://seed:30000", tp_rank
+                )
+                assert not rdma_called
+
+                # Old transfer_engine client rejects new seed (kvqr keys).
+                new_te_info = {
+                    k: (2000 + i, v.numel(), v.element_size())
+                    for i, (k, v) in enumerate(seed_model.named_parameters())
+                }
+                monkeypatch.setattr(
+                    loader_mod,
+                    "get_remote_instance_transfer_engine_info_per_rank",
+                    lambda *_, info=new_te_info: ("sess", info),
+                )
+                assert not te_loader.load_model_from_remote_instance_by_transfer_engine(
+                    _legacy_key_model(canonical_state),
+                    _FakeTE(),
+                    "http://seed:30000",
+                    tp_rank,
+                )
+                assert not rdma_called
+
+                # New NCCL seed broadcasts canonical [Q, K, V, ...] without mutating live weights.
+                wire_from_new = []
+                exporter = WeightExporter(
+                    tp_rank=tp_rank,
+                    tp_size=tp_size,
+                    gpu_id=0,
+                    get_model_path=lambda: "",
+                    get_model=lambda m=seed_model: m,
+                )
+                exporter._weights_send_group[f"g_29500_{tp_rank}"] = object()
+                monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+                monkeypatch.setattr(
+                    torch.distributed,
+                    "broadcast",
+                    lambda t, src, group: wire_from_new.append(t.detach().clone()),
+                )
+                monkeypatch.setattr(
+                    torch.distributed.distributed_c10d,
+                    "destroy_process_group",
+                    lambda *_: None,
+                )
+                ok, msg = exporter.send_weights_to_remote_instance(
+                    master_address="127.0.0.1",
+                    ports=",".join(["29500"] * tp_size),
+                    group_name="g",
+                )
+                assert ok, msg
+                assert torch.equal(seed_attn.kvqr.weight, expected_w)
+                assert torch.equal(seed_attn.kvqr.bias, expected_b)
+                param_names = [n for n, _ in seed_model.named_parameters()]
+                w_idx = param_names.index("llm.layers.0.attn.kvqr.weight")
+                b_idx = param_names.index("llm.layers.0.attn.kvqr.bias")
+                assert torch.equal(
+                    wire_from_new[w_idx],
+                    canonical_state["llm.layers.0.attn.qkvr.weight"],
+                )
+                assert torch.equal(
+                    wire_from_new[b_idx],
+                    canonical_state["llm.layers.0.attn.qkvr.bias"],
+                )
+
+            # Rollback checks (old-key reader vs new kvqr dumps): fail fast with KeyError.
+            sharded_loader = ShardedStateLoader(LoadConfig(load_format="sharded_state"))
+            remote_loader = RemoteModelLoader(LoadConfig(load_format="remote"))
+            model_cfg = SimpleNamespace(
+                model_path=str(sharded_dir), revision=None, dtype=torch.float32
+            )
+            legacy_cfg = SimpleNamespace(
+                model_path=str(legacy_dir), revision=None, dtype=torch.float32
+            )
+            device_cfg = SimpleNamespace(device="cpu")
+
+            old_reader = _legacy_key_model(canonical_state)
+            monkeypatch.setattr(
+                loader_mod, "_initialize_model", lambda *_, m=old_reader: m
+            )
+            with pytest.raises(KeyError, match=r"llm\.layers\.0\.attn\.kvqr\."):
+                sharded_loader.load_model(
+                    model_config=model_cfg, device_config=device_cfg
+                )
+            with pytest.raises(KeyError, match=r"llm\.layers\.0\.attn\.kvqr\."):
+                remote_loader._load_model_from_remote_kv(
+                    _legacy_key_model(canonical_state), model_cfg, kv_client
+                )
+
+            # Upgrade checks (new kvqr reader vs old qkvr dumps + new dumps + canonical NCCL wire).
+            with _qkvr_target(tp_rank=tp_rank, tp_size=tp_size, q_bias=True) as (
+                dst_model,
+                dst_attn,
+            ):
+                monkeypatch.setattr(
+                    loader_mod, "_initialize_model", lambda *_, m=dst_model: m
+                )
+                with pytest.raises(KeyError, match=r"llm\.layers\.0\.attn\.qkvr\."):
+                    sharded_loader.load_model(
+                        model_config=legacy_cfg, device_config=device_cfg
+                    )
+                with pytest.raises(KeyError, match=r"llm\.layers\.0\.attn\.qkvr\."):
+                    remote_loader._load_model_from_remote_kv(
+                        dst_model, model_cfg, old_kv
+                    )
+
+                # New-to-new sharded and Redis KV round-trips succeed bit-for-bit.
+                dst_attn.kvqr.weight.data.zero_()
+                dst_attn.kvqr.bias.data.zero_()
+                sharded_loader.load_model(
+                    model_config=model_cfg, device_config=device_cfg
+                )
+                assert torch.equal(dst_attn.kvqr.weight, expected_w)
+                assert torch.equal(dst_attn.kvqr.bias, expected_b)
+
+                dst_attn.kvqr.weight.data.zero_()
+                dst_attn.kvqr.bias.data.zero_()
+                remote_loader._load_model_from_remote_kv(
+                    dst_model, model_cfg, kv_client
+                )
+                assert torch.equal(dst_attn.kvqr.weight, expected_w)
+                assert torch.equal(dst_attn.kvqr.bias, expected_b)
+
+                # Canonical NCCL wire (from old or new seed) -> new kvqr client matches 6-way F.linear.
+                dst_model.llm.layers[0].attn = dst_attn
+                dst_attn.kvqr.weight.data.zero_()
+                dst_attn.kvqr.bias.data.zero_()
+                nccl_loader = RemoteInstanceModelLoader(
+                    LoadConfig(
+                        load_format="remote_instance",
+                        remote_instance_weight_loader_backend="nccl",
+                        tp_rank=1,  # avoid spawning HTTP thread on rank 0
+                    )
+                )
+                fake_client = SimpleNamespace(
+                    build_group=lambda **_: None,
+                    _model_update_group=object(),
+                )
+                wire_iter = iter(wire_from_new)
+                monkeypatch.setattr(
+                    torch.distributed,
+                    "broadcast",
+                    lambda t, src, group: t.copy_(next(wire_iter)),
+                )
+                nccl_loader.load_model_from_remote_instance_by_nccl(
+                    dst_model,
+                    fake_client,
+                    SimpleNamespace(dtype=torch.float32),
+                    SimpleNamespace(gpu_id=0),
+                )
+                assert torch.equal(dst_attn.kvqr.weight, expected_w)
+                assert torch.equal(dst_attn.kvqr.bias, expected_b)
+                _assert_project_sources_matches(
+                    dst_attn,
+                    sources,
+                    specs,
+                    weights,
+                    biases,
+                    tp_rank=tp_rank,
+                    tp_size=tp_size,
+                    local_stride=local_stride,
+                    active_biases={"wq_du"},
+                )
+
+
+def test_direct_update_and_remote_save_atomic_across_ranks_runners_and_pp(
+    tmp_path, monkeypatch
+):
+    """Reject invalid direct tensor updates and incompatible remote-save targets before any rank writes."""
+    import threading
+    from contextlib import nullcontext
+
+    from sglang.srt.connector import ConnectorType
+    from sglang.srt.managers.io_struct import RpcReqInput, RpcReqOutput
+    from sglang.srt.managers.scheduler import Scheduler
+    from sglang.srt.managers.scheduler_components import (
+        weight_updater as sched_weight_updater_mod,
+    )
+    from sglang.srt.managers.scheduler_components.weight_updater import (
+        SchedulerWeightUpdaterManager,
+        _WeightUpdateSession,
+    )
+    from sglang.srt.managers.scheduler_pp_mixin import SchedulerPPMixin
+    from sglang.srt.model_executor.model_runner_components import (
+        weight_updater as weight_updater_mod,
+    )
+    from sglang.srt.model_executor.model_runner_components.weight_exporter import (
+        WeightExporter,
+    )
+    from sglang.srt.model_executor.model_runner_components.weight_updater import (
+        WeightUpdater,
+    )
+    from sglang.srt.model_loader import loader as loader_mod
+    from sglang.srt.model_loader.loader import RemoteModelLoader
+    from sglang.srt.runtime_context import get_parallel
+
+    monkeypatch.setattr(
+        weight_updater_mod, "monkey_patch_torch_reductions", lambda: None
+    )
+    monkeypatch.setattr(
+        sched_weight_updater_mod, "control_request_barrier", lambda: None
+    )
+
+    def _make_updater(model, tp_rank):
+        return WeightUpdater(
+            tp_rank=tp_rank,
+            device="cpu",
+            gpu_id=0,
+            model_config=None,
+            custom_weight_loaders={},
+            get_model=lambda m=model: m,
+            update_model_fields=lambda *args, **kwargs: None,
+            recapture_cuda_graph=lambda: None,
+            get_model_runner=lambda: None,
+        )
+
+    def _make_two_rank_gather():
+        barrier = threading.Barrier(2)
+        slots = [None, None]
+
+        def _gather(rank_idx, obj):
+            slots[rank_idx] = obj
+            barrier.wait()
+            res = list(slots)
+            barrier.wait()
+            return res
+
+        return _gather
+
+    def _make_layer_model(layer_ids, fill_val):
+        m = nn.Module()
+        m.llm = nn.Module()
+        layers = nn.ModuleDict()
+        for lid in layer_ids:
+            layer = nn.Module()
+            layer.attn = nn.Module()
+            layer.attn.kvqr = nn.Linear(4, 4, bias=False)
+            layer.attn.kvqr.weight.data.fill_(fill_val + lid)
+            layer.attn.wo_ud = nn.Linear(4, 4, bias=False)
+            layer.attn.wo_ud.weight.data.fill_(fill_val + 10.0 + lid)
+            layers[str(lid)] = layer
+        m.llm.layers = layers
+        return m
+
+    # 1) TP=2 direct update: rank 0 receives valid kvqr key, rank 1 receives old qkvr key.
+    # Neither rank may copy any tensor, and both ranks return success=False.
+    r0_model = _make_layer_model([0], 1.0)
+    r1_model = _make_layer_model([0], 2.0)
+    orig_r0_kvqr = r0_model.llm.layers["0"].attn.kvqr.weight.detach().clone()
+    orig_r1_kvqr = r1_model.llm.layers["0"].attn.kvqr.weight.detach().clone()
+    gather_tp2 = _make_two_rank_gather()
+    thread_local = threading.local()
+    monkeypatch.setattr(
+        sched_weight_updater_mod,
+        "control_request_all_gather_object",
+        lambda obj: gather_tp2(thread_local.rank, obj),
+    )
+
+    tp2_outputs = [None, None]
+    tp2_flushed = [False, False]
+
+    def _run_tp2_direct(rank_idx, model, batch):
+        thread_local.rank = rank_idx
+        updater = _make_updater(model, tp_rank=rank_idx)
+
+        def _flush(**kwargs):
+            tp2_flushed[rank_idx] = True
+            return True
+
+        manager = SchedulerWeightUpdaterManager(
+            tp_worker=SimpleNamespace(
+                model_runner=SimpleNamespace(device="cpu", weight_updater=updater),
+                weight_update_runners=lambda u=updater: [
+                    ("target", SimpleNamespace(weight_updater=u))
+                ],
+                deserialize_own_rank=lambda payloads, b=batch: b,
+            ),
+            draft_worker=None,
+            memory_saver_adapter=None,
+            flush_cache=_flush,
+            is_fully_idle=lambda **kwargs: True,
+            scheduler=SimpleNamespace(
+                record_weight_version_change=lambda new_version: None,
+                wait_for_launched_forward=lambda: None,
+            ),
+        )
+        manager._session = _WeightUpdateSession(selector="all")
+        tp2_outputs[rank_idx] = manager.update_weights_from_tensor(
+            SimpleNamespace(
+                serialized_named_tensors=[b"", b""],
+                load_format="direct",
+                selector="all",
+                weight_version=None,
+                flush_cache=True,
+                torch_empty_cache=False,
+            )
+        )
+
+    reset_context()
+    try:
+        publish(ServerArgs(model_path="dummy", device="cpu", tp_size=2), role="test")
+        with get_parallel().override(
+            tp_size=2,
+            pp_size=1,
+            pp_rank=0,
+            tp_group=SimpleNamespace(cpu_group=None),
+        ):
+            t0 = threading.Thread(
+                target=_run_tp2_direct,
+                args=(
+                    0,
+                    r0_model,
+                    [("llm.layers.0.attn.kvqr.weight", torch.full((4, 4), 9.0))],
+                ),
+            )
+            t1 = threading.Thread(
+                target=_run_tp2_direct,
+                args=(
+                    1,
+                    r1_model,
+                    [("llm.layers.0.attn.qkvr.weight", torch.full((4, 4), 9.0))],
+                ),
+            )
+            t0.start()
+            t1.start()
+            t0.join()
+            t1.join()
+    finally:
+        reset_context()
+
+    assert not tp2_outputs[0].success and not tp2_outputs[1].success
+    assert "llm.layers.0.attn.qkvr.weight" in tp2_outputs[0].message
+    assert tp2_flushed == [False, False]
+    assert torch.equal(r0_model.llm.layers["0"].attn.kvqr.weight, orig_r0_kvqr)
+    assert torch.equal(r1_model.llm.layers["0"].attn.kvqr.weight, orig_r1_kvqr)
+
+    # 2) selector="all" with target + draft: target owns key, draft does not.
+    # Neither runner may copy any tensor before draft's key check runs.
+    monkeypatch.setattr(
+        sched_weight_updater_mod,
+        "control_request_all_gather_object",
+        lambda obj: [obj],
+    )
+    target_model = _make_layer_model([0], 3.0)
+    draft_model = nn.Linear(4, 4, bias=False)
+    draft_model.weight.data.fill_(4.0)
+    orig_target_wo = target_model.llm.layers["0"].attn.wo_ud.weight.detach().clone()
+    orig_draft_w = draft_model.weight.detach().clone()
+    target_updater = _make_updater(target_model, tp_rank=0)
+    draft_updater = _make_updater(draft_model, tp_rank=0)
+    flushed_all = False
+
+    def _flush_all(**kwargs):
+        nonlocal flushed_all
+        flushed_all = True
+        return True
+
+    reset_context()
+    try:
+        publish(ServerArgs(model_path="dummy", device="cpu", tp_size=1), role="test")
+        with get_parallel().override(tp_group=SimpleNamespace(cpu_group=None)):
+            manager = SchedulerWeightUpdaterManager(
+                tp_worker=SimpleNamespace(
+                    model_runner=SimpleNamespace(
+                        device="cpu", weight_updater=target_updater
+                    ),
+                    weight_update_runners=lambda: [
+                        ("target", SimpleNamespace(weight_updater=target_updater))
+                    ],
+                    deserialize_own_rank=lambda payloads: [
+                        ("llm.layers.0.attn.wo_ud.weight", torch.full((4, 4), 8.0))
+                    ],
+                ),
+                draft_worker=SimpleNamespace(
+                    weight_update_runners=lambda: [
+                        ("draft", SimpleNamespace(weight_updater=draft_updater))
+                    ]
+                ),
+                memory_saver_adapter=None,
+                flush_cache=_flush_all,
+                is_fully_idle=lambda **kwargs: True,
+                scheduler=SimpleNamespace(
+                    record_weight_version_change=lambda new_version: None,
+                    wait_for_launched_forward=lambda: None,
+                ),
+            )
+            manager._session = _WeightUpdateSession(selector="all")
+            out_all = manager.update_weights_from_tensor(
+                SimpleNamespace(
+                    serialized_named_tensors=[b""],
+                    load_format="direct",
+                    selector="all",
+                    weight_version=None,
+                    flush_cache=True,
+                    torch_empty_cache=False,
+                )
+            )
+    finally:
+        reset_context()
+
+    assert not out_all.success
+    assert "llm.layers.0.attn.wo_ud.weight" in out_all.message
+    assert not flushed_all
+    assert torch.equal(target_model.llm.layers["0"].attn.wo_ud.weight, orig_target_wo)
+    assert torch.equal(draft_model.weight, orig_draft_w)
+
+    # 3) RemoteModelLoader.save_model + PP split change (16,16 -> 17,15), TP=2
+    # cross-rank pre-write validation, and PP non-first stage RPC short-circuit.
+    class _MemKVClient:
+        def __init__(self):
+            self.store = {}
+            self._lock = threading.Lock()
+
+        def set(self, key, tensor):
+            with self._lock:
+                self.store[key] = tensor.detach().clone()
+
+        def setstr(self, key, obj):
+            with self._lock:
+                self.store[key] = obj
+
+        def list(self, prefix):
+            with self._lock:
+                return [k for k in self.store if k.startswith(prefix)]
+
+    kv = _MemKVClient()
+    monkeypatch.setattr(
+        loader_mod, "create_remote_connector", lambda *_, c=kv: nullcontext(c)
+    )
+    monkeypatch.setattr(loader_mod, "get_connector_type", lambda *_: ConnectorType.KV)
+
+    # Seed an original PP=2 split: stage 0 owns layer 0, stage 1 owns layer 1.
+    orig_stage0 = _make_layer_model([0], 1.0)
+    orig_stage1 = _make_layer_model([1], 2.0)
+    reset_context()
+    try:
+        publish(
+            ServerArgs(model_path="dummy", device="cpu", tp_size=1, pp_size=2),
+            role="test",
+        )
+        with get_parallel().override(tp_size=1, pp_size=2, tp_rank=0, pp_rank=0):
+            RemoteModelLoader.save_model(
+                orig_stage0, str(tmp_path), "redis://host:6379/m"
+            )
+        with get_parallel().override(tp_size=1, pp_size=2, tp_rank=0, pp_rank=1):
+            RemoteModelLoader.save_model(
+                orig_stage1, str(tmp_path), "redis://host:6379/m"
+            )
+        snapshot = {k: v.clone() for k, v in kv.store.items()}
+
+        # Shifted split (stage 0 now owns layers 0 and 1, a strict superset of old rank_0).
+        shifted_stage0 = _make_layer_model([0, 1], 5.0)
+        with get_parallel().override(tp_size=1, pp_size=2, tp_rank=0, pp_rank=0):
+            with pytest.raises(ValueError, match=r"fresh URL"):
+                RemoteModelLoader.save_model(
+                    shifted_stage0, str(tmp_path), "redis://host:6379/m"
+                )
+        assert set(kv.store) == set(snapshot)
+        for k, v in snapshot.items():
+            assert torch.equal(kv.store[k], v)
+
+        # Partial dump with only rank_1 populated still fails on stage 0 before writing.
+        partial_kv = _MemKVClient()
+        partial_kv.set("m/keys/rank_1/llm.layers.1.attn.kvqr.weight", torch.ones(4, 4))
+        monkeypatch.setattr(
+            loader_mod,
+            "create_remote_connector",
+            lambda *_, c=partial_kv: nullcontext(c),
+        )
+        with get_parallel().override(tp_size=1, pp_size=2, tp_rank=0, pp_rank=0):
+            with pytest.raises(ValueError, match=r"fresh URL"):
+                RemoteModelLoader.save_model(
+                    orig_stage0, str(tmp_path), "redis://host:6379/m"
+                )
+        assert set(partial_kv.store) == {"m/keys/rank_1/llm.layers.1.attn.kvqr.weight"}
+
+        # PP stage 1 skips dispatching RpcReqInput when stage 0 already failed.
+        dispatched = False
+        sent_verdicts = []
+        stage1 = SimpleNamespace(
+            scheduler_stage_metrics=None,
+            session_controller=SimpleNamespace(maybe_reap=lambda now: None),
+            _tokenized_requests=lambda req: (),
+            pp_group=SimpleNamespace(is_first_rank=False, is_last_rank=True),
+            _pp_reqs_awaiting_verdict=(),
+            _pp_verdict_send_work=[],
+            _pp_recv_verdict=lambda: (
+                False,
+                RpcReqOutput(success=False, message="save to a fresh URL"),
+            ),
+            _pp_send_pyobj_to_next_stage=lambda data, **kw: (
+                sent_verdicts.append(data) or []
+            ),
+            send_control_output=lambda *a, **kw: None,
+            flush_wrapper=SimpleNamespace(check_pending=lambda: None),
+            external_corpus_manager=None,
+            _request_dispatcher=lambda req: (_ for _ in ()).throw(
+                AssertionError("stage 1 must not dispatch failed RPC")
+            ),
+            _rust_control_ack=lambda req: None,
+        )
+        stage1._pp_pass_verdict = SchedulerPPMixin._pp_pass_verdict.__get__(stage1)
+        with get_parallel().override(tp_size=1, pp_size=2, tp_rank=0, pp_rank=1):
+            Scheduler.process_input_requests(
+                stage1,
+                [
+                    RpcReqInput(
+                        method="save_remote_model",
+                        parameters={"url": "redis://host:6379/m"},
+                    )
+                ],
+            )
+        assert not dispatched and sent_verdicts == []
+    finally:
+        reset_context()
+
+    # TP=2 save_remote_model: old rank_0-only prefix must block rank 1 before it writes.
+    tp2_kv = _MemKVClient()
+    tp2_kv.set("m/keys/rank_0/llm.layers.0.attn.qkvr.weight", torch.ones(4, 4))
+    monkeypatch.setattr(
+        loader_mod, "create_remote_connector", lambda *_, c=tp2_kv: nullcontext(c)
+    )
+    gather_save = _make_two_rank_gather()
+    monkeypatch.setattr(
+        sched_weight_updater_mod,
+        "control_request_all_gather_object",
+        lambda obj: gather_save(thread_local.rank, obj),
+    )
+    save_errs = [None, None]
+
+    def _run_tp2_save(rank_idx, model, pp_rank=0):
+        thread_local.rank = rank_idx
+        thread_local.shard_rank = pp_rank * 2 + rank_idx
+        exporter = WeightExporter(
+            tp_rank=rank_idx,
+            tp_size=2,
+            gpu_id=0,
+            get_model_path=lambda: str(tmp_path),
+            get_model=lambda m=model: m,
+        )
+        manager = SchedulerWeightUpdaterManager(
+            tp_worker=SimpleNamespace(
+                model_runner=SimpleNamespace(device="cpu", weight_exporter=exporter),
+            ),
+            draft_worker=None,
+            memory_saver_adapter=None,
+            flush_cache=lambda **kw: True,
+            is_fully_idle=lambda **kw: True,
+            scheduler=None,
+        )
+        try:
+            manager.save_remote_model({"url": "redis://host:6379/m"})
+            save_errs[rank_idx] = None
+        except Exception as exc:
+            save_errs[rank_idx] = exc
+
+    monkeypatch.setattr(
+        loader_mod, "_checkpoint_shard_rank", lambda: thread_local.shard_rank
+    )
+    reset_context()
+    try:
+        publish(ServerArgs(model_path="dummy", device="cpu", tp_size=2), role="test")
+        with get_parallel().override(
+            tp_size=2,
+            pp_size=1,
+            pp_rank=0,
+            tp_group=SimpleNamespace(cpu_group=None),
+        ):
+            t0 = threading.Thread(target=_run_tp2_save, args=(0, orig_stage0))
+            t1 = threading.Thread(target=_run_tp2_save, args=(1, orig_stage0))
+            t0.start()
+            t1.start()
+            t0.join()
+            t1.join()
+    finally:
+        reset_context()
+
+    assert isinstance(save_errs[0], ValueError) and isinstance(save_errs[1], ValueError)
+    assert set(tp2_kv.store) == {"m/keys/rank_0/llm.layers.0.attn.qkvr.weight"}
+
+    # Fresh URL succeeds across TP=2 x PP=2 without cross-rank false rejection.
+    fresh_kv = _MemKVClient()
+    monkeypatch.setattr(
+        loader_mod, "create_remote_connector", lambda *_, c=fresh_kv: nullcontext(c)
+    )
+    reset_context()
+    try:
+        publish(
+            ServerArgs(model_path="dummy", device="cpu", tp_size=2, pp_size=2),
+            role="test",
+        )
+        for pp_rank, stage_model in ((0, orig_stage0), (1, orig_stage1)):
+            save_errs = [None, None]
+            with get_parallel().override(
+                tp_size=2,
+                pp_size=2,
+                pp_rank=pp_rank,
+                tp_group=SimpleNamespace(cpu_group=None),
+            ):
+                t0 = threading.Thread(
+                    target=_run_tp2_save, args=(0, stage_model, pp_rank)
+                )
+                t1 = threading.Thread(
+                    target=_run_tp2_save, args=(1, stage_model, pp_rank)
+                )
+                t0.start()
+                t1.start()
+                t0.join()
+                t1.join()
+            assert save_errs == [None, None]
+    finally:
+        reset_context()
+
+    for r in range(4):
+        assert any(k.startswith(f"m/keys/rank_{r}/") for k in fresh_kv.store)
 
 
 if __name__ == "__main__":

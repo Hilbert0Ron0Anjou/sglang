@@ -6,9 +6,10 @@ import hashlib
 import logging
 import time
 import uuid
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set, Tuple
 
 import fastapi
+import msgspec
 
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.lora.lora_registry import LoRARef
@@ -191,6 +192,22 @@ def _lora_load_needs_cleanup(results: List[LoRAUpdateOutput], lora_name: str) ->
     )
 
 
+def _salvage_serialized_named_tensor_payloads(raw_payloads: Any) -> List[bytes]:
+    if not isinstance(raw_payloads, (list, tuple)) or not raw_payloads:
+        return []
+    try:
+        return normalize_serialized_named_tensor_payloads(raw_payloads)
+    except Exception:
+        pass
+    salvaged: List[bytes] = []
+    for item in raw_payloads:
+        try:
+            salvaged.append(normalize_serialized_named_tensor_payloads([item])[0])
+        except Exception:
+            salvaged.append(b"")
+    return salvaged
+
+
 def check_one_payload_per_engine_rank(payloads: List[bytes]) -> None:
     parallel = get_parallel()
     expected = parallel.tp_size * parallel.pp_size
@@ -199,6 +216,38 @@ def check_one_payload_per_engine_rank(payloads: List[bytes]) -> None:
             "serialized_named_tensors must hold one payload per engine rank "
             f"(tp_size * pp_size = {expected}), got {len(payloads)}"
         )
+
+
+def _merge_tensor_update_results(
+    results: List[UpdateWeightsFromTensorReqOutput],
+) -> Tuple[bool, str]:
+    failed = [r for r in results if not r.success]
+    if not failed:
+        return FanOutCommunicator.merge_results(results)
+    errors = list(dict.fromkeys(r.message for r in failed if r.message))
+    return False, " | ".join(errors) or "Failed"
+
+
+def _track_background_task(tasks: Set[asyncio.Task], task: asyncio.Task) -> None:
+    tasks.add(task)
+
+    def _on_done(done_task: asyncio.Task) -> None:
+        tasks.discard(done_task)
+        if not done_task.cancelled():
+            done_task.exception()
+
+    task.add_done_callback(_on_done)
+
+
+async def _run_owned_task(tasks: Set[asyncio.Task], op):
+    caller_cancelled = asyncio.Event()
+    task = asyncio.create_task(op(caller_cancelled))
+    _track_background_task(tasks, task)
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        caller_cancelled.set()
+        raise
 
 
 class TokenizerControlMixin:
@@ -210,6 +259,8 @@ class TokenizerControlMixin:
     def init_communicators(self: TokenizerManager):
         dispatch_pairs = []
         self._control_communicator_by_type = {}
+        self._weight_op_lock = asyncio.Lock()
+        self._background_control_tasks: Set[asyncio.Task] = set()
         for spec in _COMMUNICATOR_SPECS:
             name, resp_type = spec[0], spec[1]
             mode = spec[2] if len(spec) > 2 else "queueing"
@@ -372,13 +423,22 @@ class TokenizerControlMixin:
         self: TokenizerManager, timeout_s: Optional[float] = None
     ) -> FlushCacheReqOutput:
         self.auto_create_handle_loop()
-        results = await self.flush_cache_communicator(
-            FlushCacheReqInput(timeout_s=timeout_s)
-        )
-        result = next((reply for reply in results if not reply.success), results[0])
-        if result.success and self.mm_processor is not None:
-            self.mm_processor.clear_preprocess_cache()
-        return result
+
+        async def _run(caller_cancelled: asyncio.Event) -> FlushCacheReqOutput:
+            async with self._weight_op_lock:
+                if caller_cancelled.is_set():
+                    return FlushCacheReqOutput(success=False, message="Cancelled")
+                results = await self.flush_cache_communicator(
+                    FlushCacheReqInput(timeout_s=timeout_s)
+                )
+                result = next(
+                    (reply for reply in results if not reply.success), results[0]
+                )
+                if result.success and self.mm_processor is not None:
+                    self.mm_processor.clear_preprocess_cache()
+                return result
+
+        return await _run_owned_task(self._background_control_tasks, _run)
 
     async def clear_hicache_storage(self: TokenizerManager) -> ClearHiCacheReqOutput:
         """Clear the hierarchical cache storage."""
@@ -536,15 +596,16 @@ class TokenizerControlMixin:
         self: TokenizerManager, communicator, obj
     ) -> list:
         self.auto_create_handle_loop()
-        async with self.is_pause_cond:
-            is_paused = self.is_pause
-            # whoever paused the engine holds the writer lock; taking it again deadlocks
-            if is_paused:
-                results = await communicator(obj)
-        if not is_paused:
-            async with self.model_update_lock.writer_lock:
-                results = await communicator(obj)
-        return results
+
+        async def _run(caller_cancelled: asyncio.Event) -> list:
+            async def _execute() -> list:
+                if caller_cancelled.is_set():
+                    raise asyncio.CancelledError
+                return await communicator(obj)
+
+            return await self._run_exclusive_weight_op(_execute)
+
+        return await _run_owned_task(self._background_control_tasks, _run)
 
     async def begin_weight_update(
         self: TokenizerManager,
@@ -640,6 +701,90 @@ class TokenizerControlMixin:
         result = (await self.send_weights_to_remote_instance_communicator(obj))[0]
         return result.success, result.message
 
+    async def _run_exclusive_weight_op(self: TokenizerManager, op):
+        async with self.is_pause_cond:
+            is_paused = self.is_pause
+            if is_paused:
+                async with self._weight_op_lock:
+                    return await op()
+        async with self.model_update_lock.writer_lock:
+            async with self._weight_op_lock:
+                return await op()
+
+    async def _send_tensor_update_abort(
+        self: TokenizerManager,
+        update_id: str,
+        *,
+        load_format: Any,
+        selector: Any,
+        payloads: Optional[List[bytes]] = None,
+    ) -> None:
+        safe_load_format = load_format if isinstance(load_format, str) else None
+        safe_selector = selector if selector in ("target", "draft", "all") else "all"
+        req = UpdateWeightsFromTensorReqInput(
+            serialized_named_tensors=list(payloads) if payloads else [],
+            load_format=safe_load_format,
+            flush_cache=False,
+            abort_all_requests=False,
+            weight_version=None,
+            selector=safe_selector,
+            torch_empty_cache=False,
+            phase="abort",
+            update_id=update_id,
+        )
+        try:
+            await self.update_weights_from_tensor_communicator(req)
+        except Exception:
+            logger.exception(
+                "Failed to abort update_weights_from_tensor %s",
+                update_id,
+            )
+
+    async def _release_rejected_tensor_payloads(
+        self: TokenizerManager,
+        payloads: List[bytes],
+        *,
+        load_format: Any,
+        selector: Any,
+    ) -> None:
+        if not any(payloads):
+            return
+
+        async def _release_rejected(_caller_cancelled: asyncio.Event) -> None:
+            async def _execute_abort() -> None:
+                await self._send_tensor_update_abort(
+                    uuid.uuid4().hex,
+                    load_format=load_format,
+                    selector=selector,
+                    payloads=payloads,
+                )
+
+            await self._run_exclusive_weight_op(_execute_abort)
+
+        try:
+            await _run_owned_task(self._background_control_tasks, _release_rejected)
+        except Exception:
+            logger.exception(
+                "Failed to release rejected update_weights_from_tensor payload"
+            )
+
+    async def release_rejected_tensor_weight_update_body(
+        self: TokenizerManager, body: Any
+    ) -> None:
+        if not isinstance(body, dict) or get_parallel().dp_size != 1:
+            return
+        payloads = _salvage_serialized_named_tensor_payloads(
+            body.get("serialized_named_tensors")
+        )
+        if not any(payloads):
+            return
+        self.auto_create_handle_loop()
+        await self._release_rejected_tensor_payloads(
+            payloads,
+            load_format=body.get("load_format"),
+            selector=body.get("selector"),
+        )
+
     async def update_weights_from_tensor(
         self: TokenizerManager,
         obj: UpdateWeightsFromTensorReqInput,
@@ -650,34 +795,103 @@ class TokenizerControlMixin:
             "data-parallel replicas are not supported for update weights from tensor"
         )
 
+        if obj.phase != "single" or obj.update_id is not None:
+            await self._release_rejected_tensor_payloads(
+                _salvage_serialized_named_tensor_payloads(obj.serialized_named_tensors),
+                load_format=obj.load_format,
+                selector=obj.selector,
+            )
+            return (
+                False,
+                "'phase' and 'update_id' are internal update_weights_from_tensor parameters",
+            )
+
         if obj.abort_all_requests:
             self.abort_request(abort_all=True)
 
-        obj.serialized_named_tensors = normalize_serialized_named_tensor_payloads(
-            obj.serialized_named_tensors
-        )
+        try:
+            obj.serialized_named_tensors = normalize_serialized_named_tensor_payloads(
+                obj.serialized_named_tensors
+            )
+        except Exception:
+            await self._release_rejected_tensor_payloads(
+                _salvage_serialized_named_tensor_payloads(obj.serialized_named_tensors),
+                load_format=obj.load_format,
+                selector=obj.selector,
+            )
+            raise
         try:
             check_one_payload_per_engine_rank(obj.serialized_named_tensors)
         except ValueError as e:
+            await self._release_rejected_tensor_payloads(
+                obj.serialized_named_tensors,
+                load_format=obj.load_format,
+                selector=obj.selector,
+            )
             return False, str(e)
 
-        async with self.is_pause_cond:
-            is_paused = self.is_pause
-            if is_paused:
-                results = await self.update_weights_from_tensor_communicator(obj)
+        async def _send_abort(
+            update_id: str, payloads: Optional[List[bytes]] = None
+        ) -> None:
+            await self._send_tensor_update_abort(
+                update_id,
+                load_format=obj.load_format,
+                selector=obj.selector,
+                payloads=payloads,
+            )
 
-        if not is_paused:
-            async with self.model_update_lock.writer_lock:
-                results = await self.update_weights_from_tensor_communicator(obj)
+        async def _run_two_phase(caller_cancelled: asyncio.Event) -> Tuple[bool, str]:
+            async def _execute() -> Tuple[bool, str]:
+                update_id = uuid.uuid4().hex
+                if caller_cancelled.is_set():
+                    if any(obj.serialized_named_tensors):
+                        await _send_abort(update_id, obj.serialized_named_tensors)
+                    return False, "Cancelled"
 
-        success, message = FanOutCommunicator.merge_results(results)
-        if success and obj.flush_cache and self.mm_processor is not None:
-            self.mm_processor.clear_preprocess_cache()
-        if success and obj.weight_version is not None:
-            self._update_weight_version_if_provided(obj.weight_version)
-            message += f" Weight version updated to {obj.weight_version}."
+                prepare_req = msgspec.structs.replace(
+                    obj, phase="prepare", update_id=update_id
+                )
+                apply_req = UpdateWeightsFromTensorReqInput(
+                    serialized_named_tensors=[],
+                    load_format=obj.load_format,
+                    flush_cache=obj.flush_cache,
+                    abort_all_requests=False,
+                    weight_version=obj.weight_version,
+                    selector=obj.selector,
+                    torch_empty_cache=obj.torch_empty_cache,
+                    phase="apply",
+                    update_id=update_id,
+                )
+                try:
+                    prepare_results = (
+                        await self.update_weights_from_tensor_communicator(prepare_req)
+                    )
+                except Exception:
+                    await _send_abort(update_id)
+                    raise
+                prepare_ok, prepare_msg = _merge_tensor_update_results(prepare_results)
+                if not prepare_ok or caller_cancelled.is_set():
+                    await _send_abort(update_id)
+                    return False, (prepare_msg if not prepare_ok else "Cancelled")
 
-        return success, message
+                try:
+                    apply_results = await self.update_weights_from_tensor_communicator(
+                        apply_req
+                    )
+                except Exception:
+                    await _send_abort(update_id)
+                    raise
+                success, message = _merge_tensor_update_results(apply_results)
+                if success and obj.flush_cache and self.mm_processor is not None:
+                    self.mm_processor.clear_preprocess_cache()
+                if success and obj.weight_version is not None:
+                    self._update_weight_version_if_provided(obj.weight_version)
+                    message += f" Weight version updated to {obj.weight_version}."
+                return success, message
+
+            return await self._run_exclusive_weight_op(_execute)
+
+        return await _run_owned_task(self._background_control_tasks, _run_two_phase)
 
     async def update_weights_from_ipc(
         self: TokenizerManager,
@@ -918,10 +1132,17 @@ class TokenizerControlMixin:
         request: Optional[fastapi.Request] = None,
     ):
         self.auto_create_handle_loop()
-        results = await self.release_memory_occupation_communicator(obj)
-        success, message = FanOutCommunicator.merge_results(results)
-        if not success:
-            raise RuntimeError(message)
+
+        async def _run(caller_cancelled: asyncio.Event):
+            async with self._weight_op_lock:
+                if caller_cancelled.is_set():
+                    raise asyncio.CancelledError
+                results = await self.release_memory_occupation_communicator(obj)
+                success, message = FanOutCommunicator.merge_results(results)
+                if not success:
+                    raise RuntimeError(message)
+
+        await _run_owned_task(self._background_control_tasks, _run)
 
     async def resume_memory_occupation(
         self: TokenizerManager,
@@ -929,13 +1150,63 @@ class TokenizerControlMixin:
         request: Optional[fastapi.Request] = None,
     ):
         self.auto_create_handle_loop()
-        await self.resume_memory_occupation_communicator(obj)
 
-    async def collective_rpc(self: TokenizerManager, obj: RpcReqInput) -> RpcReqOutput:
-        self.auto_create_handle_loop()
+        async def _run(caller_cancelled: asyncio.Event):
+            async with self._weight_op_lock:
+                if caller_cancelled.is_set():
+                    raise asyncio.CancelledError
+                await self.resume_memory_occupation_communicator(obj)
+
+        await _run_owned_task(self._background_control_tasks, _run)
+
+    async def _send_rpc(self: TokenizerManager, obj: RpcReqInput) -> RpcReqOutput:
         results = await self.rpc_communicator(obj)
         errors = dict.fromkeys(r.message for r in results if not r.success)
         return RpcReqOutput(success=not errors, message="; ".join(errors))
+
+    async def collective_rpc(self: TokenizerManager, obj: RpcReqInput) -> RpcReqOutput:
+        self.auto_create_handle_loop()
+        if obj.method == "save_remote_model":
+            base_params = dict(obj.parameters or {})
+            if "_phase" in base_params:
+                return RpcReqOutput(
+                    success=False,
+                    message="'_phase' is an internal save_remote_model parameter",
+                )
+
+            async def _run_two_phase_save(
+                caller_cancelled: asyncio.Event,
+            ) -> RpcReqOutput:
+                async def _execute() -> RpcReqOutput:
+                    if caller_cancelled.is_set():
+                        return RpcReqOutput(success=False, message="Cancelled")
+                    validate_out = await self._send_rpc(
+                        RpcReqInput(
+                            method="save_remote_model",
+                            parameters={**base_params, "_phase": "validate"},
+                        )
+                    )
+                    if not validate_out.success or caller_cancelled.is_set():
+                        return (
+                            validate_out
+                            if not validate_out.success
+                            else RpcReqOutput(success=False, message="Cancelled")
+                        )
+                    return await self._send_rpc(
+                        RpcReqInput(
+                            method="save_remote_model",
+                            parameters={**base_params, "_phase": "write"},
+                        )
+                    )
+
+                return await self._run_exclusive_weight_op(_execute)
+
+            return await _run_owned_task(
+                self._background_control_tasks, _run_two_phase_save
+            )
+        return await _run_owned_task(
+            self._background_control_tasks, lambda _: self._send_rpc(obj)
+        )
 
     async def check_weights(
         self: TokenizerManager,

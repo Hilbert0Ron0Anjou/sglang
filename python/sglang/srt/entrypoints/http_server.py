@@ -685,6 +685,20 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
             content={"detail": jsonable_encoder(detail)},
         )
 
+    if (
+        route_path == "/update_weights_from_tensor"
+        and request.method == "POST"
+        and _global_state is not None
+        and _global_state.tokenizer_manager is not None
+    ):
+        tokenizer_manager = _global_state.tokenizer_manager
+        try:
+            await tokenizer_manager.release_rejected_tensor_weight_update_body(exc.body)
+        except Exception:
+            logger.exception(
+                "Failed to release rejected /update_weights_from_tensor payload"
+            )
+
     exc_str = str(exc)
     errors_str = str(exc.errors())
 
