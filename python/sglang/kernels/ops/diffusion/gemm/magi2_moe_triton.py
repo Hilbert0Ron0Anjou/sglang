@@ -560,6 +560,8 @@ def magi2_moe_ranked_supported(
     the Gluon kernel on sm90 or the warp-specialized kernel on sm100."""
     if (
         device.type != "cuda"
+        # ROCm also reports device type "cuda" and MI300 / MI355 capability (9, x).
+        or torch.version.hip is not None
         or head_dim % 64
         or head_dim > 256
         or (2 * intermediate_size) % 256
